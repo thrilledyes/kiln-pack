@@ -123,6 +123,22 @@ bash engine/pack.sh tests/demo-train
 
 - `deepspeed` 和真实 GPU 的配合、昇腾 / CANN、其他厂商的卡、跨节点训练。
 
+## v4 分区交付与安全边界（DELIVERY_MODE=partitioned）
+
+在保留 `PROFILE=serve|train` 和默认 `DELIVERY_MODE=monolithic`（兼容原有单镜像用法）的基础上，新增正交的 `DELIVERY_MODE=partitioned`：
+
+| 交付物 | 内容 | 明确排除 |
+|---|---|---|
+| `runtime.tar` | 离线 Docker 运行环境、公共依赖、通用启动器、显式公开入口 | 受保护 `.py`/`.so`、策略明文或密文、密钥、builder、内部清单 |
+| `core.kpkg` | AES-256-GCM 认证加密的编译产物（保留相对路径与真实 ABI 后缀） | 受保护 `.py`、`.c`、缓存、调优原始数据 |
+| `policy.kpkg` | AES-256-GCM 认证加密的配置/执行计划（无策略时显式声明不存在） | 搜索空间、调优日志、训练数据 |
+| `manifest.json` | 格式版本、版本、确定性 `compat_id`、平台、镜像 ID、分区摘要与 Ed25519 签名 | 密钥、明文超参、敏感路径、内部源清单 |
+
+- **零热路径开销**：验签、解密和装配仅在业务进程启动前执行一次，无常驻 daemon、sidecar、import hook、懒解密或请求级校验；装配完成后使用标准 Python import 和原有调用路径，推理热路径新增保护操作数为 0。
+- **保护边界**：防止未取得外部密钥时离线读取受保护源码、编译产物及策略配方，防止篡改与跨版本混装；但**不能**阻止持有合法密钥、控制宿主机或读取已装配目录/运行内存的运行方获取内容，也不承诺二进制不可逆或阻止完整合法旧版本被重放。
+- **仅更新 Policy**：通过 `engine/kiln_cli.py update-policy` 复用完全相同的 `runtime.tar`、`core.kpkg` 和 `compat_id`，仅重签新 `manifest.json` 并核对未变产物摘要不变。
+- **当前环境说明**：无 Docker/GPU 时仅完成单元测试、模拟故障验收与热路径 AST 结构审计（硬件性能基准脚本 `tests/bench_hotpath.py` 输出 `NOT_RUN_NO_HARDWARE`）。
+
 ## 许可证
 
 Apache License 2.0，见 [LICENSE](LICENSE)。
