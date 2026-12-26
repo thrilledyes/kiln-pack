@@ -36,22 +36,43 @@ from partition import (
 )
 
 
-def _write_private(path, data, mode=0o600):
+def _write_private(path, data, mode=0o600, exclusive=True):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    if p.is_symlink():
+        raise PartitionError(f"拒绝写入符号链接: {p}")
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC)
+    try:
+        fd = os.open(str(p), flags, mode)
+    except FileExistsError:
+        raise PartitionError(f"拒绝覆盖已存在的密钥文件: {p}（请先移走或指定新的 --out-dir）") from None
     with os.fdopen(fd, "wb") as f:
         f.write(data if isinstance(data, (bytes, bytearray)) else data.encode("utf-8"))
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def _cmd_keygen(args):
     out = Path(args.out_dir)
+    if out.is_symlink():
+        raise PartitionError(f"输出目录不能是符号链接: {out}")
     out.mkdir(parents=True, exist_ok=True)
+    targets = (
+        "core.key",
+        "policy.key",
+        "manifest_signing_private.pem",
+        "manifest_trusted_public.pem",
+    )
+    existing = [name for name in targets if (out / name).exists() or (out / name).is_symlink()]
+    if existing:
+        raise PartitionError(
+            f"输出目录已存在密钥文件，拒绝覆盖: {', '.join(existing)}（请指定新的 --out-dir）"
+        )
     priv_pem, pub_pem = generate_signing_keypair_pem()
-    _write_private(out / "core.key", generate_symmetric_key_b64() + "\n", 0o600)
-    _write_private(out / "policy.key", generate_symmetric_key_b64() + "\n", 0o600)
-    _write_private(out / "manifest_signing_private.pem", priv_pem, 0o600)
-    _write_private(out / "manifest_trusted_public.pem", pub_pem, 0o644)
+    _write_private(out / "core.key", generate_symmetric_key_b64() + "\n", 0o600, exclusive=True)
+    _write_private(out / "policy.key", generate_symmetric_key_b64() + "\n", 0o600, exclusive=True)
+    _write_private(out / "manifest_signing_private.pem", priv_pem, 0o600, exclusive=True)
+    _write_private(out / "manifest_trusted_public.pem", pub_pem, 0o644, exclusive=True)
     print(f"已生成离线密钥材料到: {out}（私钥与对称密钥权限 0600，请妥善独立保管，勿提交至 Git）")
     return 0
 
@@ -199,6 +220,57 @@ def _extract_public_app(image_id, dest):
         raise PartitionError(f"解开 Runtime 公开文件失败: {extract.stderr.decode('utf-8', 'replace').strip()}")
 
 
+def _build_runtime_spec(args):
+    from runtime_spec import (
+        RuntimeSpec,
+        RuntimeSpecError,
+        load_runtime_spec_json,
+        parse_device_ids,
+        to_docker_run_argv,
+        validate_runtime_spec,
+    )
+    if args.runtime_spec:
+        spec = load_runtime_spec_json(args.runtime_spec)
+    else:
+        spec = RuntimeSpec(
+            backend=args.backend or "cpu",
+            device_ids=parse_device_ids(args.device_ids) if args.device_ids else (),
+        )
+    if args.backend and args.runtime_spec:
+        spec = RuntimeSpec(
+            **{**spec.__dict__, "backend": args.backend}
+        )
+    if args.device_ids and args.runtime_spec:
+        spec = RuntimeSpec(
+            **{**spec.__dict__, "device_ids": parse_device_ids(args.device_ids)}
+        )
+    try:
+        validate_runtime_spec(spec)
+    except RuntimeSpecError as exc:
+        raise PartitionError(f"硬件/运行时配置无效: {exc}") from None
+    return spec, to_docker_run_argv
+
+
+def _compose_docker_run(spec, to_docker_run_argv, image, name, detach, rm, ports, env_list, volumes, labels, redact_env=False):
+    argv = ["docker", "run", "--name", name]
+    argv.append("-d" if detach else "--rm")
+    for k, v in (labels or {}).items():
+        argv.extend(["--label", f"{k}={v}"])
+    argv.extend(to_docker_run_argv(spec, redact_env=redact_env))
+    for p in ports or ():
+        argv.extend(["-p", p])
+    for vol in volumes or ():
+        argv.extend(["-v", vol])
+    for kv in env_list or ():
+        if redact_env and "=" in kv:
+            ek, _ev = kv.split("=", 1)
+            argv.extend(["-e", f"{ek}=<REDACTED>"])
+        else:
+            argv.extend(["-e", kv])
+    argv.append(image)
+    return argv
+
+
 def _cmd_start(args):
     delivery_dir = os.path.abspath(args.delivery_dir)
     pub_pem = Path(args.trusted_pubkey).read_bytes()
@@ -208,6 +280,52 @@ def _cmd_start(args):
         expected_compat_id=args.compat_id,
         expected_image_id=args.image_id,
     )
+    spec, to_docker_run_argv = _build_runtime_spec(args)
+    instance_id = args.instance_id or f"run-{os.getpid()}"
+    cname = args.name or f"kiln-{manifest['app_name']}-{instance_id}"
+
+    # 干跑模式：不加载镜像、不解密、不调 Docker，直接输出脱敏 argv 与 RuntimeSpec 摘要
+    if args.dry_run:
+        fake_mounts = [
+            f"/run/kiln-inst-{instance_id}/app:/app:ro",
+        ]
+        if manifest.get("has_policy"):
+            fake_mounts.append(f"/run/kiln-inst-{instance_id}/policy:/run/kiln-policy:ro")
+        fake_mounts.extend(args.volume or [])
+        fake_env = [
+            "KILN_DELIVERY_MODE=partitioned",
+            "KILN_CONFIG_ENCRYPT=on" if manifest.get("has_policy") else "KILN_CONFIG_ENCRYPT=off",
+        ]
+        if manifest.get("has_policy"):
+            fake_env.extend(["KILN_POLICY_DIR=/run/kiln-policy", "KILN_REQUIRE_POLICY=1"])
+        fake_env.extend(args.env or [])
+        base_argv = _compose_docker_run(
+            spec,
+            to_docker_run_argv,
+            image=manifest["image_id"],
+            name=cname,
+            detach=bool(args.detach),
+            rm=(not args.detach),
+            ports=(args.port,) if args.port else (),
+            env_list=fake_env,
+            volumes=fake_mounts,
+            labels={
+                "kiln.managed": "1",
+                "kiln.instance_id": instance_id,
+                "kiln.app": manifest["app_name"],
+            },
+            redact_env=True,
+        )
+        print(json.dumps({
+            "status": "dry_run",
+            "container": cname,
+            "instance_id": instance_id,
+            "backend": spec.backend,
+            "device_ids": list(spec.device_ids),
+            "argv": base_argv,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
     image_id = _load_runtime_image(delivery_dir, manifest["image_id"])
     core_key = load_key_from_source(
         key_file=args.core_key_file, env_name="KILN_CORE_KEY", label="core_key"
@@ -218,7 +336,6 @@ def _cmd_start(args):
             key_file=args.policy_key_file, env_name="KILN_POLICY_KEY", label="policy_key"
         )
 
-    instance_id = args.instance_id or f"run-{os.getpid()}"
     memory_only = not args.allow_disk
     if args.base_dir:
         base_dir = args.base_dir
@@ -252,36 +369,43 @@ def _cmd_start(args):
     finally:
         shutil.rmtree(public_tmp, ignore_errors=True)
 
-    cname = args.name or f"kiln-{manifest['app_name']}-{instance_id}"
-    run_cmd = ["docker", "run", "--name", cname]
-    if args.detach:
-        run_cmd.append("-d")
-    else:
-        run_cmd.append("--rm")
-    if args.port:
-        run_cmd.extend(["-p", args.port])
-    run_cmd.extend([
-        "-v", f"{assembled['app_dir']}:/app:ro",
-        "-e", "KILN_DELIVERY_MODE=partitioned",
-        "-e", "KILN_CONFIG_ENCRYPT=on" if manifest.get("has_policy") else "KILN_CONFIG_ENCRYPT=off",
-    ])
+    run_env = [
+        "KILN_DELIVERY_MODE=partitioned",
+        "KILN_CONFIG_ENCRYPT=on" if manifest.get("has_policy") else "KILN_CONFIG_ENCRYPT=off",
+    ]
+    run_vols = [f"{assembled['app_dir']}:/app:ro"]
     if assembled.get("policy_dir"):
-        run_cmd.extend([
-            "-v", f"{assembled['policy_dir']}:/run/kiln-policy:ro",
-            "-e", "KILN_POLICY_DIR=/run/kiln-policy",
-            "-e", "KILN_REQUIRE_POLICY=1",
-        ])
-    for item in args.env or []:
-        run_cmd.extend(["-e", item])
-    for item in args.volume or []:
-        run_cmd.extend(["-v", item])
-    run_cmd.append(image_id)
+        run_vols.append(f"{assembled['policy_dir']}:/run/kiln-policy:ro")
+        run_env.extend(["KILN_POLICY_DIR=/run/kiln-policy", "KILN_REQUIRE_POLICY=1"])
+    run_env.extend(args.env or [])
+    run_vols.extend(args.volume or [])
+
+    run_cmd = _compose_docker_run(
+        spec,
+        to_docker_run_argv,
+        image=image_id,
+        name=cname,
+        detach=bool(args.detach),
+        rm=(not args.detach),
+        ports=(args.port,) if args.port else (),
+        env_list=run_env,
+        volumes=run_vols,
+        labels={
+            "kiln.managed": "1",
+            "kiln.instance_id": instance_id,
+            "kiln.app": manifest["app_name"],
+        },
+        redact_env=False,
+    )
 
     meta = {
         "container": cname,
+        "container_id": None,
         "instance_id": instance_id,
         "base_dir": base_dir,
         "image_id": image_id,
+        "backend": spec.backend,
+        "device_ids": list(spec.device_ids),
         "app_dir": assembled["app_dir"],
         "policy_dir": assembled.get("policy_dir"),
     }
@@ -294,6 +418,9 @@ def _cmd_start(args):
             cleanup_instance(base_dir, instance_id)
             detail = (proc.stderr or proc.stdout or "").strip()
             raise PartitionError(f"启动容器失败（码 {proc.returncode}）{(': ' + detail) if detail else ''}")
+        cid = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else None
+        meta["container_id"] = cid
+        Path(meta_path).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"status": "started", **meta}, ensure_ascii=False, indent=2))
         return 0
     proc = subprocess.run(run_cmd, check=False)
@@ -301,41 +428,99 @@ def _cmd_start(args):
     return proc.returncode
 
 
-def _instance_from_container(name):
+def _inspect_container_ownership(name):
     proc = subprocess.run(
-        ["docker", "inspect", "-f", "{{range .Mounts}}{{.Destination}}={{.Source}}\n{{end}}", name],
+        [
+            "docker", "inspect", "-f",
+            '{{.Id}}\t{{index .Config.Labels "kiln.managed"}}\t{{index .Config.Labels "kiln.instance_id"}}\t'
+            '{{range .Mounts}}{{.Destination}}={{.Source}};{{end}}',
+            name,
+        ],
         check=False,
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
-        return None, None
-    for line in (proc.stdout or "").splitlines():
-        if "=" not in line:
+        return None
+    parts = (proc.stdout or "").strip().split("\t", 3)
+    if len(parts) < 4:
+        return None
+    cid, managed, label_inst, mounts_raw = parts
+    found_base, found_inst = None, (label_inst or None)
+    for item in mounts_raw.split(";"):
+        if "=" not in item:
             continue
-        dest, source = line.split("=", 1)
+        dest, source = item.split("=", 1)
         if dest != "/app" or not source:
             continue
         inst_dir = os.path.dirname(os.path.abspath(source))
         base_name = os.path.basename(inst_dir)
         if base_name.startswith("kiln-inst-"):
-            return os.path.dirname(inst_dir), base_name[len("kiln-inst-"):]
-    return None, None
+            found_base = os.path.dirname(inst_dir)
+            found_inst = found_inst or base_name[len("kiln-inst-"):]
+            break
+    return {
+        "container_id": cid or None,
+        "managed": (managed == "1"),
+        "instance_id": found_inst,
+        "base_dir": found_base,
+    }
 
 
 def _cmd_stop(args):
     base_dir = args.base_dir
     instance_id = args.instance_id
-    if args.name and (not base_dir or not instance_id):
-        found_base, found_inst = _instance_from_container(args.name)
-        base_dir = base_dir or found_base
-        instance_id = instance_id or found_inst
+    errors = []
+    target_id = args.name
     if args.name:
-        subprocess.run(["docker", "stop", "-t", str(args.timeout), args.name], check=False)
-        subprocess.run(["docker", "rm", "-fv", args.name], check=False)
+        info = _inspect_container_ownership(args.name)
+        if info is None:
+            errors.append(f"无法 inspect 容器 {args.name}（可能不存在或 Docker 异常）")
+        else:
+            if args.instance_id and info["instance_id"] and info["instance_id"] != args.instance_id:
+                raise PartitionError(
+                    f"容器 {args.name} 归属 instance_id={info['instance_id']}，与请求 {args.instance_id} 不符，拒绝停止"
+                )
+            base_dir = base_dir or info["base_dir"]
+            instance_id = instance_id or info["instance_id"]
+            if info["container_id"]:
+                target_id = info["container_id"]
+        if info is not None:
+            stop_proc = subprocess.run(
+                ["docker", "stop", "-t", str(args.timeout), target_id],
+                check=False, capture_output=True, text=True,
+            )
+            if stop_proc.returncode != 0:
+                detail = (stop_proc.stderr or stop_proc.stdout or "").strip()
+                errors.append(f"docker stop 失败（rc={stop_proc.returncode}）: {detail}")
+            rm_proc = subprocess.run(
+                ["docker", "rm", "-fv", target_id],
+                check=False, capture_output=True, text=True,
+            )
+            if rm_proc.returncode != 0:
+                detail = (rm_proc.stderr or rm_proc.stdout or "").strip()
+                errors.append(f"docker rm 失败（rc={rm_proc.returncode}）: {detail}")
+    removed = False
     if base_dir and instance_id:
-        cleanup_instance(base_dir, instance_id)
-    print(json.dumps({"status": "stopped", "name": args.name, "instance_id": instance_id}, ensure_ascii=False))
+        try:
+            removed = cleanup_instance(base_dir, instance_id)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"清理装配目录失败: {exc}")
+    if errors:
+        print(json.dumps({
+            "status": "ERROR",
+            "name": args.name,
+            "instance_id": instance_id,
+            "cleaned": removed,
+            "errors": errors,
+        }, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 1
+    print(json.dumps({
+        "status": "stopped",
+        "name": args.name,
+        "instance_id": instance_id,
+        "cleaned": removed,
+    }, ensure_ascii=False))
     return 0
 
 
@@ -407,6 +592,10 @@ def main(argv=None):
     p_start.add_argument("--port", default=None, help="例如 127.0.0.1:18000:8000")
     p_start.add_argument("--detach", action="store_true")
     p_start.add_argument("--allow-disk", action="store_true")
+    p_start.add_argument("--runtime-spec", default=None, help="硬件/运行时 JSON 配置文件")
+    p_start.add_argument("--backend", default=None, help="cpu|nvidia|ascend|kunlun|mthreads|metax|generic")
+    p_start.add_argument("--device-ids", default=None, help="有序设备 ID 列表，例如 2,3 或 0")
+    p_start.add_argument("--dry-run", action="store_true", help="仅校验并输出脱敏 docker run argv，不执行")
     p_start.add_argument("-e", "--env", action="append", default=[])
     p_start.add_argument("-v", "--volume", action="append", default=[])
     p_start.set_defaults(func=_cmd_start)

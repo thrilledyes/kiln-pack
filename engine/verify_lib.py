@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""kiln-pack 验收共用逻辑（仅依赖标准库）：
+"""kiln-pack 验收共用逻辑与统一运行器（仅依赖标准库）：
   1. 统一状态模型：PASS / FAIL / ERROR / SKIP / UNKNOWN（只有全部必需项 PASS 才通过）；
   2. loss 解析与收敛校验：支持引号、科学计数法、自定义 LOSS_TAG，拒绝中途 NaN/Inf/溢出/单点；
   3. 流式 docker save / OCI 归档逐层扫描：支持 plain tar、gzip、zstd，区分未命中与工具错误；
-  4. stop / PID 1 结果判定：校验 stop 退出码、inspect 退出码、OOMKilled、137 及过短作业；
-  5. checkpoint 校验：本次产生、根目录内、非链接、非空的普通文件。
+  4. 日志与 checkpoint 机密标记泄漏扫描（仅输出标记名，绝不打印标记值）；
+  5. stop / PID 1 结果判定：running=True/timed_out=True 锁 FAIL；serve 143 仅限主动 SIGTERM 演练；
+  6. checkpoint 校验：支持嵌套 glob，拒绝任意父目录或叶节点符号链接、越界、空文件；
+  7. 统一 run-verify 入口：将 serve/train/partitioned 三套重复 Shell 验收脚本收敛为薄包装。
 """
 import argparse
+import fnmatch
 import gzip
 import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
-from dataclasses import dataclass, asdict
-from typing import Iterable, List, Optional, Sequence, Tuple
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+from typing import List, Optional, Sequence, Tuple
 
 VALID_STATUSES = ("PASS", "FAIL", "ERROR", "SKIP", "UNKNOWN")
 
@@ -66,6 +72,21 @@ def summarize_results(results: Sequence[CheckResult]) -> dict:
     }
 
 
+def check_required_coverage(results: Sequence[CheckResult], required_names: Sequence[str]) -> Optional[CheckResult]:
+    """核对必需检查项是否全部存在结果记录，防止静默漏项假通过。"""
+    present = {r.name for r in results}
+    missing = [name for name in required_names if name not in present]
+    if missing:
+        return CheckResult(
+            name="required_coverage",
+            target=",".join(required_names),
+            required=True,
+            status="ERROR",
+            reason=f"缺少必需检查项结果记录: {', '.join(missing)}",
+        )
+    return None
+
+
 def write_report(report: dict, output_path: str) -> None:
     """安全写入 JSON 验收报告，失败时抛出 OSError 绝不吞错。"""
     parent = os.path.dirname(os.path.abspath(output_path))
@@ -88,13 +109,7 @@ def write_report(report: dict, output_path: str) -> None:
 
 
 def parse_losses(log_text: str, loss_tag: str = "loss=") -> List[Tuple[str, Optional[float]]]:
-    """从训练日志中按 loss_tag 提取全部 (原始字符串, 浮点数或 None) 样本。
-
-    兼容：
-      - loss=1.23, loss=1e-3, loss=-0.5
-      - 'loss': '1.23', 'loss': 1.23e-2
-      - NaN / Inf / -Inf / nan / inf / 溢出或残缺标记
-    """
+    """从训练日志中按 loss_tag 提取全部 (原始字符串, 浮点数或 None) 样本。"""
     escaped = re.escape(loss_tag)
     pattern = re.compile(escaped + r"""['"]?([^\s,'"}]+)""")
     samples = []
@@ -196,8 +211,17 @@ def evaluate_stop_result(
     launcher: str = "single",
     worker_ckpt_ok: bool = False,
     stop_timeout_sec: int = 30,
+    running: bool = False,
+    profile: str = "train",
+    active_sigterm: bool = True,
 ) -> CheckResult:
-    """判定容器停止与 PID 1 信号语义。"""
+    """判定容器停止与 PID 1 信号语义（P0-1）。
+
+    规则：
+      - running=True 或 timed_out=True 即使 exit_code=0 也必须 FAIL；
+      - serve 的 143 仅在主动 SIGTERM 演练（active_sigterm=True）时视为 PASS；
+      - 137 或 OOMKilled 一律 FAIL。
+    """
     if too_short:
         return CheckResult(
             name="stop_signal",
@@ -212,7 +236,15 @@ def evaluate_stop_result(
             target=launcher,
             required=True,
             status="FAIL",
-            reason=f"等待 docker stop 超时（>{stop_timeout_sec}s）",
+            reason=f"等待 docker stop 或作业运行超时（>{stop_timeout_sec}s）",
+        )
+    if running:
+        return CheckResult(
+            name="stop_signal",
+            target=launcher,
+            required=True,
+            status="FAIL",
+            reason="容器仍处于 Running 状态（即使 ExitCode=0 也视为未停止/超时失败）",
         )
     if stop_rc is None or stop_rc != 0:
         return CheckResult(
@@ -261,9 +293,16 @@ def evaluate_stop_result(
             target=launcher,
             required=True,
             status="PASS",
-            reason=f"docker stop 后正常退出（退出码 0）",
+            reason="docker stop 后正常退出（退出码 0）",
         )
-    # torchrun 等启动器在收到信号后可能非零退出（如 1），但仅当 worker 完成证据成立时接受
+    if ec == 143 and profile == "serve" and active_sigterm:
+        return CheckResult(
+            name="stop_signal",
+            target=launcher,
+            required=True,
+            status="PASS",
+            reason="serve 主动 SIGTERM 演练后退出（退出码 143）",
+        )
     if launcher in ("torchrun", "deepspeed", "accelerate") and worker_ckpt_ok:
         return CheckResult(
             name="stop_signal",
@@ -281,9 +320,20 @@ def evaluate_stop_result(
     )
 
 
+def _has_symlink_ancestor(root_real: str, candidate_path: str) -> bool:
+    rel = os.path.relpath(candidate_path, root_real)
+    cur = root_real
+    for part in rel.split(os.sep):
+        if part in ("", "."):
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
 def validate_checkpoints(host_out_dir: str, glob_pattern: str, started_after_ns: int = 0) -> CheckResult:
-    """校验 checkpoint：本次产生、位于根目录内、普通文件、非符号链接、非空。"""
-    import fnmatch
+    """校验 checkpoint：支持嵌套 glob（如 step-*/model.pt），拒绝符号链接（含父目录）、越界、空文件。"""
     if not os.path.isdir(host_out_dir):
         return CheckResult(
             name="checkpoint",
@@ -293,46 +343,70 @@ def validate_checkpoints(host_out_dir: str, glob_pattern: str, started_after_ns:
             reason=f"产物目录不存在: {host_out_dir}",
         )
     root_real = os.path.realpath(host_out_dir)
+    pat_norm = glob_pattern.replace("\\", "/").lstrip("./")
+    is_nested = "/" in pat_norm
     matched = []
-    for entry in sorted(os.scandir(host_out_dir), key=lambda e: e.name):
-        if not fnmatch.fnmatchcase(entry.name, glob_pattern):
-            continue
-        st = os.lstat(entry.path)
-        if stat.S_ISLNK(st.st_mode):
-            return CheckResult(
-                name="checkpoint",
-                target=entry.name,
-                required=True,
-                status="FAIL",
-                reason=f"checkpoint 不能是符号链接: {entry.name}",
-            )
-        if not stat.S_ISREG(st.st_mode):
-            return CheckResult(
-                name="checkpoint",
-                target=entry.name,
-                required=True,
-                status="FAIL",
-                reason=f"checkpoint 必须是普通文件: {entry.name}",
-            )
-        if os.path.realpath(entry.path) != os.path.join(root_real, entry.name):
-            return CheckResult(
-                name="checkpoint",
-                target=entry.name,
-                required=True,
-                status="FAIL",
-                reason=f"checkpoint 越出产物目录: {entry.name}",
-            )
-        if st.st_size <= 0:
-            return CheckResult(
-                name="checkpoint",
-                target=entry.name,
-                required=True,
-                status="FAIL",
-                reason=f"checkpoint 为空文件（0 字节）: {entry.name}",
-            )
-        if started_after_ns and st.st_mtime_ns < started_after_ns:
-            continue
-        matched.append(entry.name)
+
+    for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
+        # 跳过并检查符号链接子目录
+        safe_dirs = []
+        for d in sorted(dirnames):
+            dp = os.path.join(dirpath, d)
+            if os.path.islink(dp):
+                rel_d = os.path.relpath(dp, root_real).replace(os.sep, "/")
+                if fnmatch.fnmatchcase(rel_d, pat_norm) or (not is_nested and fnmatch.fnmatchcase(d, pat_norm)):
+                    return CheckResult("checkpoint", rel_d, True, "FAIL", f"checkpoint 不能是符号链接: {rel_d}")
+                continue
+            safe_dirs.append(d)
+        dirnames[:] = safe_dirs
+
+        for fn in sorted(filenames):
+            full = os.path.join(dirpath, fn)
+            rel_posix = os.path.relpath(full, root_real).replace(os.sep, "/")
+            if is_nested:
+                hit = fnmatch.fnmatchcase(rel_posix, pat_norm)
+            else:
+                hit = (dirpath == root_real) and fnmatch.fnmatchcase(fn, pat_norm)
+            if not hit:
+                continue
+            if _has_symlink_ancestor(root_real, full):
+                return CheckResult(
+                    name="checkpoint",
+                    target=rel_posix,
+                    required=True,
+                    status="FAIL",
+                    reason=f"checkpoint 或其父目录含符号链接: {rel_posix}",
+                )
+            st = os.lstat(full)
+            if not stat.S_ISREG(st.st_mode):
+                return CheckResult(
+                    name="checkpoint",
+                    target=rel_posix,
+                    required=True,
+                    status="FAIL",
+                    reason=f"checkpoint 必须是普通文件: {rel_posix}",
+                )
+            resolved = os.path.realpath(full)
+            if not (resolved == root_real or resolved.startswith(root_real + os.sep)):
+                return CheckResult(
+                    name="checkpoint",
+                    target=rel_posix,
+                    required=True,
+                    status="FAIL",
+                    reason=f"checkpoint 越出产物目录: {rel_posix}",
+                )
+            if st.st_size <= 0:
+                return CheckResult(
+                    name="checkpoint",
+                    target=rel_posix,
+                    required=True,
+                    status="FAIL",
+                    reason=f"checkpoint 为空文件（0 字节）: {rel_posix}",
+                )
+            if started_after_ns and st.st_mtime_ns < started_after_ns:
+                continue
+            matched.append(rel_posix)
+
     if not matched:
         return CheckResult(
             name="checkpoint",
@@ -354,7 +428,6 @@ def validate_checkpoints(host_out_dir: str, glob_pattern: str, started_after_ns:
 def _scan_stream_for_markers(stream, markers_bytes: List[bytes], chunk_size: int = 256 * 1024) -> set:
     """流式有限内存字面量扫描，处理跨 chunk 边界，绝不打印命中值。"""
     if not markers_bytes:
-        # 仍完整读完以捕获压缩/截断错误
         while stream.read(chunk_size):
             pass
         return set()
@@ -371,6 +444,68 @@ def _scan_stream_for_markers(stream, markers_bytes: List[bytes], chunk_size: int
                 hits.add(idx)
         overlap = buf[-(max_len - 1):] if max_len > 1 else b""
     return hits
+
+
+def scan_logs_and_checkpoints_for_leaks(
+    log_text: str,
+    host_out_dir: Optional[str],
+    secret_markers: Sequence[Tuple[str, str]],
+) -> CheckResult:
+    """扫描日志与产物目录中是否泄漏敏感标记（仅记录标记名，绝不打印标记值）。"""
+    active = [(lbl, val.encode("utf-8")) for lbl, val in secret_markers if val]
+    if not active:
+        return CheckResult(
+            name="runtime_leak_scan",
+            target="logs+checkpoints",
+            required=False,
+            status="SKIP",
+            reason="未配置任何机密/策略标记，跳过日志与产物泄漏扫描",
+        )
+    labels = [lbl for lbl, _ in active]
+    raw_markers = [b for _, b in active]
+    hit_labels = set()
+
+    log_bytes = (log_text or "").encode("utf-8", errors="replace")
+    for idx, mb in enumerate(raw_markers):
+        if mb in log_bytes:
+            hit_labels.add(f"log:{labels[idx]}")
+
+    if host_out_dir and os.path.isdir(host_out_dir):
+        for dirpath, dirnames, filenames in os.walk(host_out_dir, followlinks=False):
+            dirnames[:] = [d for d in sorted(dirnames) if not os.path.islink(os.path.join(dirpath, d))]
+            for fn in sorted(filenames):
+                full = os.path.join(dirpath, fn)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    continue
+                try:
+                    with open(full, "rb") as f:
+                        hits = _scan_stream_for_markers(f, raw_markers)
+                    for idx in hits:
+                        hit_labels.add(f"ckpt:{labels[idx]}")
+                except OSError as exc:
+                    return CheckResult(
+                        name="runtime_leak_scan",
+                        target="logs+checkpoints",
+                        required=True,
+                        status="ERROR",
+                        reason=f"读取产物文件失败，无法完成泄漏扫描: {fn} ({exc})",
+                    )
+
+    if hit_labels:
+        return CheckResult(
+            name="runtime_leak_scan",
+            target="logs+checkpoints",
+            required=True,
+            status="FAIL",
+            reason=f"在日志或产物中检测到禁止泄漏的标记（已脱敏）: {', '.join(sorted(hit_labels))}",
+        )
+    return CheckResult(
+        name="runtime_leak_scan",
+        target="logs+checkpoints",
+        required=True,
+        status="PASS",
+        reason=f"日志与产物未命中标记: {', '.join(labels)}",
+    )
 
 
 def _detect_compression(head: bytes) -> str:
@@ -405,19 +540,9 @@ def _scan_layer_blob(tf: tarfile.TarFile, member_name: str, markers_bytes: List[
             zstd_bin = shutil.which("zstd")
             if not zstd_bin:
                 return set(), f"层 {member_name} 使用 zstd 压缩，但当前环境缺少 zstd 工具"
-            proc = subprocess.Popen(
-                [zstd_bin, "-dc"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            # 用线程/简化管道避免死锁：先按分块喂给 stdin 的风险较小时用 tempfile，这里写到临时文件更安全
-            import tempfile
             with tempfile.TemporaryFile() as tmp_in:
                 shutil.copyfileobj(raw_f, tmp_in)
                 tmp_in.seek(0)
-                proc.kill() if proc.poll() is None else None
-                proc.communicate()
                 zproc = subprocess.Popen(
                     [zstd_bin, "-dc"],
                     stdin=tmp_in,
@@ -459,7 +584,6 @@ def _resolve_archive_entries(tf: tarfile.TarFile) -> Tuple[List[str], Optional[s
             if not layers:
                 return [], "manifest.json 中缺少 Layers"
             entries.extend(layers)
-        # 保留去重顺序
         seen = set()
         return [e for e in entries if not (e in seen or seen.add(e))], None
 
@@ -499,10 +623,7 @@ def scan_image_archive(
     secret_markers: Sequence[Tuple[str, str]] = (),
     control_marker: Optional[str] = None,
 ) -> Tuple[List[CheckResult], dict]:
-    """扫描 docker save / OCI tar 归档的所有层，绝不在报告中输出敏感标记值。
-
-    secret_markers: list of (label, value)，仅 label 会出现在报告中。
-    """
+    """扫描 docker save / OCI tar 归档的所有层，绝不在报告中输出敏感标记值。"""
     results: List[CheckResult] = []
     meta = {"layers_scanned": 0, "layers_total": 0, "control_found": False, "hit_labels": []}
     if not os.path.isfile(archive_path):
@@ -570,13 +691,341 @@ def scan_image_archive(
     return results, meta
 
 
+# ---------------------------------------------------------------------------
+# 统一验收运行器（供 serve / train / partitioned 三个薄 Shell 包装共同调用）
+# ---------------------------------------------------------------------------
+
+def _run(cmd: Sequence[str], env: Optional[dict] = None, timeout: Optional[int] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, check=False, capture_output=True, text=True, env=env, timeout=timeout)
+
+
+def _load_pack_conf(project_dir: str) -> dict:
+    """用 bash 安全读取 pack.conf 中的变量并序列化为 JSON，避免自写解析器失真。"""
+    conf_path = os.path.join(project_dir, "pack.conf")
+    if not os.path.isfile(conf_path):
+        raise RuntimeError(f"找不到 {conf_path}")
+    script = (
+        'set -e; source "$1"; '
+        'python3 -c \'import json,os; keys=["APP_NAME","VERSION","PROFILE","DELIVERY_MODE",'
+        '"VERIFY_STRICT","EXPOSE_PORT","VERIFY_HOST_PORT","VERIFY_TIMEOUT","VERIFY_STOP_TIMEOUT",'
+        '"HEALTHCHECK_CMD","VERIFY_CMD","VERIFY_START_CMD","VERIFY_ENV","VERIFY_DOCKER_ARGS",'
+        '"VERIFY_LOG_CONTAINS","VERIFY_LOSS","LOSS_TAG","CKPT_GLOB","OUTPUT_DIR","CONFIG_ENCRYPT",'
+        '"SECRET_MARKER","CONFIG_MARKER","ORIGIN_MARKERS","PACK_KEEP","LAUNCHER","RUNTIME_UID","RUNTIME_GID"]; '
+        'print(json.dumps({k: os.environ.get(k, "") for k in keys}))\''
+    )
+    keys_export = (
+        'set -a; source "$1"; set +a; '
+        'python3 -c \'import json,os; keys=["APP_NAME","VERSION","PROFILE","DELIVERY_MODE",'
+        '"VERIFY_STRICT","EXPOSE_PORT","VERIFY_HOST_PORT","VERIFY_TIMEOUT","VERIFY_STOP_TIMEOUT",'
+        '"HEALTHCHECK_CMD","VERIFY_CMD","VERIFY_START_CMD","VERIFY_ENV","VERIFY_DOCKER_ARGS",'
+        '"VERIFY_LOG_CONTAINS","VERIFY_LOSS","LOSS_TAG","CKPT_GLOB","OUTPUT_DIR","CONFIG_ENCRYPT",'
+        '"SECRET_MARKER","CONFIG_MARKER","ORIGIN_MARKERS","PACK_KEEP","LAUNCHER","RUNTIME_UID","RUNTIME_GID"]; '
+        'print(json.dumps({k: os.environ.get(k, "") for k in keys}))\''
+    )
+    _ = script
+    proc = _run(["bash", "-c", keys_export, "_", conf_path])
+    if proc.returncode != 0:
+        raise RuntimeError(f"读取 pack.conf 失败: {(proc.stderr or proc.stdout).strip()}")
+    return json.loads(proc.stdout)
+
+
+def _check_origin_metadata(image_ref: str, origin_markers_raw: str) -> CheckResult:
+    markers = [m for m in origin_markers_raw.split() if m]
+    if not markers:
+        return CheckResult("origin_metadata", image_ref, False, "SKIP", "未设置 ORIGIN_MARKERS，跳过来源痕迹检查")
+    proc = _run(["docker", "image", "inspect", image_ref])
+    if proc.returncode != 0:
+        return CheckResult("origin_metadata", image_ref, True, "ERROR", "docker image inspect 失败")
+    text = proc.stdout or ""
+    hits = [m for m in markers if m in text]
+    if hits:
+        return CheckResult("origin_metadata", image_ref, True, "FAIL", f"镜像元数据命中来源痕迹标记: {len(hits)} 项")
+    return CheckResult("origin_metadata", image_ref, True, "PASS", f"镜像元数据未命中 {len(markers)} 项来源标记")
+
+
+def _print_and_summarize(results: List[CheckResult], report_out: Optional[str] = None) -> int:
+    rep = summarize_results(results)
+    if report_out:
+        write_report(rep, report_out)
+    for r in results:
+        tag = f"[{r.status}]"
+        print(f"  {tag:9s} {r.name}: {r.reason}")
+    print(f"汇总: {rep['overall']} ({rep['counts']})")
+    return rep["exit_code"]
+
+
+def _check_listing_rules(listing_lines: List[str], protected: List[str], policy: List[str], pack_keep: str, is_runtime_only: bool) -> List[CheckResult]:
+    out: List[CheckResult] = []
+    files = set(listing_lines)
+    for rel in protected:
+        base = rel[:-3] if rel.endswith(".py") else rel
+        if f"/app/{rel}" in files:
+            out.append(CheckResult(f"no_plain:{rel}", rel, True, "FAIL", f"仍存在受保护源码明文: /app/{rel}"))
+        else:
+            out.append(CheckResult(f"no_plain:{rel}", rel, True, "PASS", f"无明文: {rel}"))
+        has_so = any(re.match(rf"^/app/{re.escape(base)}\..*\.so$", p) for p in files)
+        if is_runtime_only:
+            out.append(CheckResult(
+                f"runtime_no_so:{base}", base, True,
+                "FAIL" if has_so else "PASS",
+                "Runtime 泄漏 Core 扩展" if has_so else "Runtime 无 Core 扩展",
+            ))
+        else:
+            out.append(CheckResult(
+                f"has_so:{base}", base, True,
+                "PASS" if has_so else "FAIL",
+                f"有编译产物: {base}*.so" if has_so else f"缺编译产物: {base}*.so",
+            ))
+    if is_runtime_only:
+        for rel in policy:
+            out.append(CheckResult(
+                f"runtime_no_policy:{rel}", rel, True,
+                "FAIL" if f"/app/{rel}" in files else "PASS",
+                "Runtime 泄漏策略明文" if f"/app/{rel}" in files else "Runtime 无策略明文",
+            ))
+    has_mid = any(p.endswith((".c", ".pyx")) for p in files)
+    out.append(CheckResult("no_intermediate", "/app", True, "FAIL" if has_mid else "PASS", "残留 .c/.pyx" if has_mid else "无 .c/.pyx 中间产物"))
+    has_conf = "/app/pack.conf" in files
+    out.append(CheckResult("no_pack_conf", "/app/pack.conf", True, "FAIL" if has_conf else "PASS", "镜像含 pack.conf" if has_conf else "无 pack.conf"))
+    return out
+
+
+def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) -> int:
+    """统一执行 serve / train / partitioned 验收，返回 0 仅当全部必需项 PASS。"""
+    engine_dir = os.path.dirname(os.path.abspath(__file__))
+    project_dir = os.path.abspath(project_dir)
+    cfg = _load_pack_conf(project_dir)
+    profile = cfg.get("PROFILE") or ("serve" if mode == "serve" else "train")
+    if mode in ("serve", "train"):
+        profile = mode
+    verify_strict = os.environ.get("KILN_VERIFY_STRICT") or cfg.get("VERIFY_STRICT") or ("on" if mode == "partitioned" else "off")
+    results: List[CheckResult] = []
+    secret_markers: List[Tuple[str, str]] = []
+    if cfg.get("SECRET_MARKER"):
+        secret_markers.append(("SECRET_MARKER", cfg["SECRET_MARKER"]))
+    if cfg.get("CONFIG_MARKER"):
+        secret_markers.append(("CONFIG_MARKER", cfg["CONFIG_MARKER"]))
+    if cfg.get("CONFIG_ENCRYPT") == "on" and os.environ.get("KILN_CONFIG_KEY"):
+        secret_markers.append(("CONFIG_KEY", os.environ["KILN_CONFIG_KEY"]))
+
+    cname = f"kiln-verify-{mode}-{os.getpid()}-{int(time.time()) % 10000}"
+    instance_id = f"verify-{os.getpid()}"
+    base_dir = os.environ.get("KILN_ASSEMBLE_BASE") or ("/dev/shm" if os.path.isdir("/dev/shm") else "")
+    allow_disk = False
+    if mode == "partitioned" and not base_dir:
+        base_dir = tempfile.gettempdir()
+        allow_disk = True
+        print("  [WARN] 当前环境没有 /dev/shm，验收装配显式使用 --allow-disk。", file=sys.stderr)
+
+    host_out = None
+    save_tar = None
+    cleanup_errors: List[str] = []
+    run_log_text = ""
+
+    try:
+        if mode == "partitioned":
+            if not delivery_dir:
+                raise RuntimeError("partitioned 模式需要传入交付目录")
+            delivery_dir = os.path.abspath(delivery_dir)
+            trusted_pub = os.environ.get("KILN_TRUSTED_PUBKEY", "")
+            core_key_file = os.environ.get("KILN_CORE_KEY_FILE", "")
+            policy_key_file = os.environ.get("KILN_POLICY_KEY_FILE", "")
+            exp_path = os.environ.get("KILN_EXPECTED_MANIFEST", "")
+            vproc = _run([sys.executable, os.path.join(engine_dir, "kiln_cli.py"), "verify", delivery_dir, "--trusted-pubkey", trusted_pub])
+            if vproc.returncode != 0:
+                results.append(CheckResult("bundle_verify", delivery_dir, True, "FAIL", f"交付清单校验失败: {(vproc.stderr or vproc.stdout).strip()}"))
+                return _print_and_summarize(results)
+            results.append(CheckResult("bundle_verify", delivery_dir, True, "PASS", "交付清单签名与分区摘要通过"))
+            manifest = json.loads(open(os.path.join(delivery_dir, "manifest.json"), encoding="utf-8").read())
+            image_ref = manifest["image_id"]
+            if _run(["docker", "load", "-i", os.path.join(delivery_dir, "runtime.tar")]).returncode != 0:
+                results.append(CheckResult("docker_load", "runtime.tar", True, "ERROR", "docker load runtime.tar 失败"))
+                return _print_and_summarize(results)
+            exp = json.loads(open(exp_path, encoding="utf-8").read()) if exp_path and os.path.isfile(exp_path) else {}
+            list_proc = _run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", image_ref, "-c", "find /app -type f | sort"])
+            if list_proc.returncode != 0:
+                results.append(CheckResult("image_listing", image_ref, True, "ERROR", "枚举 Runtime /app 失败"))
+            else:
+                listing = [ln.strip() for ln in list_proc.stdout.splitlines() if ln.strip()]
+                results.extend(_check_listing_rules(listing, exp.get("protected", []), exp.get("policy", []), cfg.get("PACK_KEEP", ""), is_runtime_only=True))
+            scan_res, _ = scan_image_archive(os.path.join(delivery_dir, "runtime.tar"), secret_markers=secret_markers, control_marker="[kiln] app=")
+            results.extend(scan_res)
+            # 检查配套包和 manifest 中无策略明文标记
+            if cfg.get("CONFIG_MARKER"):
+                cm_bytes = cfg["CONFIG_MARKER"].encode("utf-8")
+                leaked = []
+                for fn in ("core.kpkg", "policy.kpkg", "manifest.json"):
+                    fp = os.path.join(delivery_dir, fn)
+                    if os.path.isfile(fp) and cm_bytes in open(fp, "rb").read():
+                        leaked.append(fn)
+                results.append(CheckResult(
+                    "bundle_no_policy_marker", delivery_dir, True,
+                    "FAIL" if leaked else "PASS",
+                    f"配套包出现策略明文标记: {leaked}" if leaked else "配套包与清单无策略明文标记",
+                ))
+        else:
+            image_ref = os.environ.get("KILN_VERIFY_IMAGE_ID") or f"{cfg['APP_NAME']}:{cfg['VERSION']}"
+            id_proc = _run(["docker", "image", "inspect", "--format", "{{.Id}}", image_ref])
+            if id_proc.returncode != 0 or not id_proc.stdout.strip():
+                results.append(CheckResult("resolve_image", image_ref, True, "ERROR", f"无法解析镜像 ID: {image_ref}"))
+                return _print_and_summarize(results)
+            image_ref = id_proc.stdout.strip()
+            list_proc = _run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", image_ref, "-c", "find /app -type f | sort"])
+            prot_proc = _run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", image_ref, "-c", "cat /app/.kiln/protected.list 2>/dev/null"])
+            if list_proc.returncode != 0 or prot_proc.returncode != 0:
+                results.append(CheckResult("image_listing", image_ref, True, "ERROR", "枚举镜像 /app 或 protected.list 失败"))
+            else:
+                listing = [ln.strip() for ln in list_proc.stdout.splitlines() if ln.strip()]
+                prot_list = [ln.strip() for ln in prot_proc.stdout.splitlines() if ln.strip()]
+                if not prot_list:
+                    results.append(CheckResult("protected_list", image_ref, True, "FAIL", "镜像缺少 /app/.kiln/protected.list"))
+                else:
+                    results.extend(_check_listing_rules(listing, prot_list, [], cfg.get("PACK_KEEP", ""), is_runtime_only=False))
+            results.append(_check_origin_metadata(image_ref, cfg.get("ORIGIN_MARKERS", "")))
+            fd, save_tar = tempfile.mkstemp(prefix="kiln-save-", suffix=".tar")
+            os.close(fd)
+            if _run(["docker", "save", "-o", save_tar, image_ref]).returncode != 0:
+                results.append(CheckResult("docker_save", image_ref, True, "ERROR", "docker save 失败"))
+            else:
+                ctrl = "KILNCFG1" if (profile == "train" and cfg.get("CONFIG_ENCRYPT") == "on") else "[kiln] app="
+                scan_res, _ = scan_image_archive(save_tar, secret_markers=secret_markers, control_marker=ctrl)
+                results.extend(scan_res)
+
+        # 启动容器执行业务验收
+        stop_timeout = int(cfg.get("VERIFY_STOP_TIMEOUT") or 30)
+        run_timeout = int(cfg.get("VERIFY_TIMEOUT") or (60 if profile == "serve" else 300))
+        env_kv = shlex.split(cfg.get("VERIFY_ENV") or "")
+        docker_extra = shlex.split(cfg.get("VERIFY_DOCKER_ARGS") or "")
+        out_dir = cfg.get("OUTPUT_DIR") or "/workspace/output"
+        if profile == "train":
+            host_out = tempfile.mkdtemp(prefix="kiln-verify-out-")
+            os.chmod(host_out, 0o775)
+            uid = int(cfg.get("RUNTIME_UID") or 10001)
+            gid = int(cfg.get("RUNTIME_GID") or uid)
+            try:
+                os.chown(host_out, uid, gid)
+            except PermissionError:
+                pass
+
+        if mode == "partitioned":
+            start_cmd = [
+                sys.executable, os.path.join(engine_dir, "kiln_cli.py"), "start", delivery_dir,
+                "--trusted-pubkey", os.environ["KILN_TRUSTED_PUBKEY"],
+                "--core-key-file", os.environ["KILN_CORE_KEY_FILE"],
+                "--base-dir", base_dir, "--instance-id", instance_id, "--name", cname, "--detach",
+            ]
+            if allow_disk:
+                start_cmd.append("--allow-disk")
+            if os.environ.get("KILN_POLICY_KEY_FILE"):
+                start_cmd.extend(["--policy-key-file", os.environ["KILN_POLICY_KEY_FILE"]])
+            if profile == "serve":
+                hp = cfg.get("VERIFY_HOST_PORT") or "0"
+                ep = cfg.get("EXPOSE_PORT") or "8000"
+                start_cmd.extend(["--port", f"127.0.0.1::{ep}" if hp == "0" else f"127.0.0.1:{hp}:{ep}"])
+            else:
+                start_cmd.extend(["-v", f"{host_out}:{out_dir}"])
+            for kv in env_kv:
+                start_cmd.extend(["-e", kv])
+            sproc = _run(start_cmd)
+            if sproc.returncode != 0:
+                results.append(CheckResult("container_start", cname, True, "ERROR", f"启动失败: {(sproc.stderr or sproc.stdout).strip()}"))
+                return _print_and_summarize(results)
+        else:
+            rcmd = ["docker", "run", "-d", "--name", cname, *docker_extra]
+            for kv in env_kv:
+                rcmd.extend(["-e", kv])
+            if cfg.get("CONFIG_ENCRYPT") == "on" and os.environ.get("KILN_CONFIG_KEY"):
+                rcmd.extend(["-e", "KILN_CONFIG_KEY"])
+            if profile == "serve":
+                hp = cfg.get("VERIFY_HOST_PORT") or "0"
+                ep = cfg.get("EXPOSE_PORT") or "8000"
+                rcmd.extend(["-p", f"127.0.0.1::{ep}" if hp == "0" else f"127.0.0.1:{hp}:{ep}"])
+            else:
+                if cfg.get("VERIFY_START_CMD"):
+                    rcmd.extend(["-e", f"KILN_VERIFY_START_CMD={cfg['VERIFY_START_CMD']}"])
+                rcmd.extend(["-v", f"{host_out}:{out_dir}"])
+            rcmd.append(image_ref)
+            sproc = _run(rcmd)
+            if sproc.returncode != 0:
+                results.append(CheckResult("container_start", cname, True, "ERROR", f"启动失败: {(sproc.stderr or sproc.stdout).strip()}"))
+                return _print_and_summarize(results)
+
+        deadline = time.monotonic() + run_timeout
+        if profile == "serve":
+            healthy = False
+            while time.monotonic() < deadline:
+                if _run(["docker", "inspect", "-f", "{{.State.Running}}", cname]).stdout.strip() != "true":
+                    break
+                if _run(["docker", "exec", cname, "/bin/sh", "/app/.kiln/healthcheck.sh"]).returncode == 0:
+                    healthy = True
+                    break
+                time.sleep(1)
+            results.append(CheckResult("healthcheck", cname, True, "PASS" if healthy else "FAIL", "健康检查通过" if healthy else f"{run_timeout}s 内健康检查未通过"))
+            if healthy:
+                if not (cfg.get("VERIFY_CMD") or "").strip():
+                    st = "FAIL" if verify_strict == "on" else "SKIP"
+                    results.append(CheckResult("verify_cmd", cname, (verify_strict == "on"), st, "未提供 VERIFY_CMD"))
+                else:
+                    port_out = _run(["docker", "port", cname, f"{cfg.get('EXPOSE_PORT') or '8000'}/tcp"]).stdout.strip()
+                    actual_port = port_out.splitlines()[0].rsplit(":", 1)[-1] if port_out else ""
+                    v_env = dict(os.environ, VERIFY_BASE_URL=f"http://127.0.0.1:{actual_port}", VERIFY_CONTAINER=cname, VERSION=cfg["VERSION"], PROJECT_DIR=project_dir)
+                    vp = _run(["bash", "-euo", "pipefail", "-c", cfg["VERIFY_CMD"]], env=v_env, timeout=60)
+                    results.append(CheckResult("verify_cmd", cname, True, "PASS" if vp.returncode == 0 else "FAIL", "接口探针通过" if vp.returncode == 0 else f"接口探针失败（码 {vp.returncode}）"))
+            still_running = (_run(["docker", "inspect", "-f", "{{.State.Running}}", cname]).stdout.strip() == "true")
+            if still_running:
+                sp = _run(["docker", "stop", "-t", str(stop_timeout), cname])
+                ip = _run(["docker", "inspect", "-f", "{{.State.ExitCode}}\t{{.State.Running}}\t{{.State.OOMKilled}}", cname])
+                ec, is_run, oom = (ip.stdout.strip().split("\t") + ["", "", ""])[:3]
+                results.append(evaluate_stop_result(
+                    stop_rc=sp.returncode, inspect_rc=ip.returncode, exit_code_raw=ec,
+                    oom_killed=(oom == "true"), running=(is_run == "true"),
+                    profile="serve", active_sigterm=True, stop_timeout_sec=stop_timeout,
+                ))
+            else:
+                results.append(CheckResult("stop_signal", cname, True, "UNKNOWN", "服务已不在运行，无法验证停止信号"))
+            run_log_text = _run(["docker", "logs", cname]).stdout + _run(["docker", "logs", cname]).stderr
+            results.append(scan_logs_and_checkpoints_for_leaks(run_log_text, None, secret_markers))
+        else:
+            timed_out = True
+            while time.monotonic() < deadline:
+                if _run(["docker", "inspect", "-f", "{{.State.Running}}", cname]).stdout.strip() != "true":
+                    timed_out = False
+                    break
+                time.sleep(1)
+            ip = _run(["docker", "inspect", "-f", "{{.State.ExitCode}}\t{{.State.Running}}\t{{.State.OOMKilled}}", cname])
+            ec, is_run, oom = (ip.stdout.strip().split("\t") + ["", "", ""])[:3]
+            if timed_out or is_run == "true":
+                results.append(CheckResult("train_exit", cname, True, "FAIL", f"训练作业超时或仍在运行（ExitCode={ec}, Running={is_run}）"))
+            elif ec == "0" and oom != "true":
+                results.append(CheckResult("train_exit", cname, True, "PASS", "训练作业正常退出（码 0）"))
+            else:
+                results.append(CheckResult("train_exit", cname, True, "FAIL", f"训练作业异常退出（ExitCode={ec}, OOMKilled={oom}）"))
+            lproc = _run(["docker", "logs", cname])
+            run_log_text = (lproc.stdout or "") + (lproc.stderr or "")
+            results.append(validate_checkpoints(host_out, cfg.get("CKPT_GLOB") or "*.pt"))
+            results.append(evaluate_losses(run_log_text, loss_tag=cfg.get("LOSS_TAG") or "loss=", enabled=(cfg.get("VERIFY_LOSS") != "off")))
+            results.append(scan_logs_and_checkpoints_for_leaks(run_log_text, host_out, secret_markers))
+    finally:
+        if mode == "partitioned":
+            cp = _run([sys.executable, os.path.join(engine_dir, "kiln_cli.py"), "stop", "--name", cname, "--instance-id", instance_id, "--base-dir", base_dir, "--timeout", str(cfg.get("VERIFY_STOP_TIMEOUT") or 30)])
+            if cp.returncode != 0:
+                cleanup_errors.append(f"清理容器/实例失败: {(cp.stderr or cp.stdout).strip()}")
+        else:
+            _run(["docker", "rm", "-fv", cname])
+        if save_tar and os.path.exists(save_tar):
+            os.unlink(save_tar)
+        if host_out and os.path.isdir(host_out):
+            shutil.rmtree(host_out, ignore_errors=True)
+    if cleanup_errors:
+        results.append(CheckResult("cleanup", cname, True, "ERROR", "; ".join(cleanup_errors)))
+    return _print_and_summarize(results)
+
+
 def _cmd_loss(args):
     text = open(args.log_file, encoding="utf-8", errors="replace").read()
     res = evaluate_losses(text, loss_tag=args.loss_tag, enabled=(not args.disabled), mode=args.mode)
     print(json.dumps(asdict(res), ensure_ascii=False))
-    if res.status == "PASS" or res.status == "SKIP":
-        return 0
-    return 1
+    return 0 if res.status in ("PASS", "SKIP") else 1
 
 
 def _cmd_scan(args):
@@ -599,6 +1048,10 @@ def _cmd_checkpoint(args):
     res = validate_checkpoints(args.dir, args.glob, started_after_ns=args.after_ns)
     print(json.dumps(asdict(res), ensure_ascii=False))
     return 0 if res.status == "PASS" else 1
+
+
+def _cmd_run_verify(args):
+    return run_verify(args.mode, args.project_dir, args.delivery_dir)
 
 
 def main(argv=None):
@@ -624,6 +1077,12 @@ def main(argv=None):
     p_ckpt.add_argument("--glob", required=True)
     p_ckpt.add_argument("--after-ns", type=int, default=0)
     p_ckpt.set_defaults(func=_cmd_checkpoint)
+
+    p_run = sub.add_parser("run-verify", help="统一验收入口（serve/train/partitioned）")
+    p_run.add_argument("--mode", choices=("serve", "train", "partitioned"), required=True)
+    p_run.add_argument("project_dir")
+    p_run.add_argument("delivery_dir", nargs="?", default=None)
+    p_run.set_defaults(func=_cmd_run_verify)
 
     args = parser.parse_args(argv)
     try:

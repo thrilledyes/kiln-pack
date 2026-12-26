@@ -97,6 +97,38 @@ def validate_output_dir(output_dir, src_abs=None, extra_forbidden=()):
     return norm
 
 
+def validate_delivery_dir(delivery_dir, src_abs=None, project_root=None, allow_existing_managed=True):
+    """校验 DELIVERY_DIR 安全性（P0-5）：禁止盲删，拒绝根目录/项目根及其祖先/符号链接/非空未纳管目录。"""
+    if not delivery_dir or not delivery_dir.startswith("/") or "\x00" in delivery_dir:
+        raise ManifestError(f"DELIVERY_DIR 必须是绝对路径: {delivery_dir!r}")
+    norm = os.path.normpath(delivery_dir)
+    if norm == "/":
+        raise ManifestError("DELIVERY_DIR 不能是根目录 /")
+    forbidden = list(FORBIDDEN_OUTPUT_DIRS)
+    for extra in (src_abs, project_root):
+        if extra:
+            forbidden.append(os.path.normpath(os.path.abspath(extra)))
+    for target in forbidden:
+        t = os.path.normpath(target)
+        if t == "/":
+            continue
+        if norm == t or t.startswith(norm + "/"):
+            raise ManifestError(f"DELIVERY_DIR ({norm}) 不能是受保护目录或其祖先 ({t})")
+    if os.path.islink(norm):
+        raise ManifestError(f"DELIVERY_DIR 不能是符号链接: {norm}")
+    if os.path.exists(norm):
+        if not os.path.isdir(norm):
+            raise ManifestError(f"DELIVERY_DIR 已存在但不是目录: {norm}")
+        entries = os.listdir(norm)
+        if entries:
+            is_managed = ("manifest.json" in entries) or (".kiln-delivery" in entries)
+            if not allow_existing_managed or not is_managed:
+                raise ManifestError(
+                    f"DELIVERY_DIR ({norm}) 非空且不是受管的 kiln 交付目录（缺少 manifest.json/.kiln-delivery），拒绝覆盖或删除"
+                )
+    return norm
+
+
 def validate_env_name(name):
     if not ENV_NAME_RE.match(name):
         raise ManifestError(f"非法环境变量名: {name!r}")
@@ -462,6 +494,12 @@ def build_expected_manifest(
             pub_sens_conflict = sorted(public_set & sensitive_set)
             if pub_sens_conflict:
                 raise ManifestError(f"敏感规则优先于公开规则，拒绝将敏感文件列入 PUBLIC_GLOBS: {pub_sens_conflict}")
+            pub_excl_conflict = sorted(public_set & excluded_explicit)
+            if pub_excl_conflict:
+                raise ManifestError(f"PUBLIC_GLOBS 与 EXCLUDE_GLOBS 冲突（请移除重叠）: {pub_excl_conflict}")
+            pub_build_conflict = sorted(public_set & build_only)
+            if pub_build_conflict:
+                raise ManifestError(f"PUBLIC_GLOBS 命中仅构建/中间文件（禁止进入公开层）: {pub_build_conflict}")
             public = sorted(public_set)
         else:
             # 未显式指定 PUBLIC_GLOBS 时，除已分类项外的普通文件视为公开（但 strict_partition 下报错提示显式声明）
@@ -617,6 +655,79 @@ def verify_delivery_inventory(expected, actual_files, require_no_unknown=False, 
     return errors
 
 
+def verify_view_inventory(
+    expected,
+    view,
+    actual_files,
+    extension_suffixes=None,
+    soabi=None,
+):
+    """三向视角清单核对（P0-2）：支持 runtime / core / policy / assembled / monolithic 五种视角。"""
+    errors = []
+    file_set = set(actual_files)
+    exp_prot = set(expected.get("protected", []))
+    exp_policy = set(expected.get("policy", []))
+    exp_public = set(expected.get("public", []))
+    pack_keep = set(expected.get("pack_keep", []))
+
+    for rel in sorted(file_set):
+        if rel.endswith((".c", ".pyx")):
+            errors.append(f"[{view}] 残留中间产物: {rel}")
+        if rel == "pack.conf":
+            errors.append(f"[{view}] 禁止包含 pack.conf")
+        if is_sensitive_path(rel) and rel not in pack_keep:
+            errors.append(f"[{view}] 禁止包含敏感文件: {rel}")
+
+    if view == "runtime":
+        # runtime 只能含 public，绝不含 protected 源码/.so 或 policy 明文
+        for rel in sorted(exp_prot):
+            if rel in file_set:
+                errors.append(f"[runtime] 受保护源码明文泄漏到 Runtime: {rel}")
+            matches = [f for f in file_set if is_valid_extension_name(f, rel, extension_suffixes, soabi)]
+            if matches:
+                errors.append(f"[runtime] Core 扩展泄漏到 Runtime: {matches}")
+        for rel in sorted(exp_policy):
+            if rel in file_set:
+                errors.append(f"[runtime] Policy 明文泄漏到 Runtime: {rel}")
+        unknown = sorted(f for f in file_set if f not in exp_public and not f.startswith(".kiln/"))
+        if unknown:
+            errors.append(f"[runtime] 存在未归属的未知文件: {unknown}")
+    elif view == "core":
+        # core 只能含 protected 对应的合法扩展
+        seen_known = set()
+        for rel in sorted(exp_prot):
+            if rel in file_set:
+                errors.append(f"[core] 受保护源码明文泄漏到 Core: {rel}")
+            matches = [f for f in file_set if is_valid_extension_name(f, rel, extension_suffixes, soabi)]
+            if len(matches) != 1:
+                errors.append(f"[core] 受保护模块应恰有一个合法扩展（{rel}），实际: {matches}")
+            seen_known.update(matches)
+        unknown = sorted(file_set - seen_known)
+        if unknown:
+            errors.append(f"[core] 存在非 Core 产物文件: {unknown}")
+    elif view == "policy":
+        missing = sorted(exp_policy - file_set)
+        extra = sorted(file_set - exp_policy)
+        if missing:
+            errors.append(f"[policy] 缺少声明的策略文件: {missing}")
+        if extra:
+            errors.append(f"[policy] 存在未声明的额外文件: {extra}")
+    elif view in ("assembled", "monolithic"):
+        require_no_unknown = (view == "assembled")
+        errors.extend(
+            verify_delivery_inventory(
+                expected,
+                actual_files,
+                require_no_unknown=require_no_unknown,
+                extension_suffixes=extension_suffixes,
+                soabi=soabi,
+            )
+        )
+    else:
+        raise ManifestError(f"未知 inventory 视角: {view!r}")
+    return errors
+
+
 def _cmd_build(args):
     req = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
     manifest = build_expected_manifest(
@@ -646,6 +757,11 @@ def _cmd_validate_output_dir(args):
     return 0
 
 
+def _cmd_validate_delivery_dir(args):
+    validate_delivery_dir(args.delivery_dir, src_abs=args.src_abs, project_root=args.project_root)
+    return 0
+
+
 def _cmd_verify_actual(args):
     expected = json.loads(Path(args.expected).read_text(encoding="utf-8"))
     actual = json.loads(Path(args.actual).read_text(encoding="utf-8"))
@@ -671,6 +787,12 @@ def main(argv=None):
     p_out.add_argument("--output-dir", required=True)
     p_out.add_argument("--src-abs", default=None)
     p_out.set_defaults(func=_cmd_validate_output_dir)
+
+    p_del = sub.add_parser("validate-delivery-dir", help="校验 DELIVERY_DIR 安全性（防误删）")
+    p_del.add_argument("--delivery-dir", required=True)
+    p_del.add_argument("--src-abs", default=None)
+    p_del.add_argument("--project-root", default=None)
+    p_del.set_defaults(func=_cmd_validate_delivery_dir)
 
     p_va = sub.add_parser("verify-actual", help="独立核对 expected 与 actual 编译清单")
     p_va.add_argument("--expected", required=True)

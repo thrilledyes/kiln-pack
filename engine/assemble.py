@@ -137,19 +137,19 @@ def assemble_bundle(
 
     os.makedirs(inst_dir, mode=0o700)
     try:
-        # 1. 解密 Core 产物（验证角色、密钥、compat_id、版本与摘要）
+        # 1. 解密 Core 产物（验证角色、密钥、app_name、compat_id 与摘要；Core 不绑定 version）
         core_files = unpack_kpkg_bytes(
             kpkg_path=os.path.join(delivery_dir, core_info["file"]),
             key=core_key,
             role="core",
-            app_name=core_info.get("seal_app", manifest["app_name"]),
-            version=core_info.get("seal_version", manifest["version"]),
-            compat_id=core_info.get("seal_compat_id", manifest["compat_id"]),
+            app_name=manifest["app_name"],
+            version=manifest["version"],
+            compat_id=manifest["compat_id"],
             expected_sha256=core_info["sha256"],
             expected_size=core_info["size"],
         )
 
-        # 2. 若声明了 Policy，解密 Policy 产物
+        # 2. 若声明了 Policy，解密 Policy 产物（绑定 app_name、version、compat_id）
         policy_files = {}
         if has_policy:
             if policy_key is None:
@@ -158,9 +158,9 @@ def assemble_bundle(
                 kpkg_path=os.path.join(delivery_dir, pol_info["file"]),
                 key=policy_key,
                 role="policy",
-                app_name=pol_info.get("seal_app", manifest["app_name"]),
-                version=pol_info.get("seal_version", manifest["version"]),
-                compat_id=pol_info.get("seal_compat_id", manifest["compat_id"]),
+                app_name=manifest["app_name"],
+                version=manifest["version"],
+                compat_id=manifest["compat_id"],
                 expected_sha256=pol_info["sha256"],
                 expected_size=pol_info["size"],
             )

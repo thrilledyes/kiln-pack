@@ -22,19 +22,35 @@ EXTRA_BUILD_ARGS=("$@")
 
 # 白名单校验额外 docker build 参数，防止绕过发布顺序、覆盖保留参数或导出含源码中间层。
 if ((${#EXTRA_BUILD_ARGS[@]})); then
-for arg in "${EXTRA_BUILD_ARGS[@]}"; do
-  case "$arg" in
-    --no-cache|--pull=false|--quiet|-q|--progress=*|--network=none) ;;
-    --target|--target=*|--output|--output=*|-o|--build-arg|--build-arg=*|--cache-to|--cache-to=*|--secret|--secret=*|--ssh|--ssh=*)
-      echo "!! 不允许的额外 docker build 参数: ${arg}（防止覆盖保留参数或导出源码中间层）" >&2
-      exit 2
-      ;;
-    *)
-      echo "!! 拒绝不在白名单内的额外 docker build 参数: ${arg}" >&2
-      exit 2
-      ;;
-  esac
-done
+  expect_net_none=0
+  for arg in "${EXTRA_BUILD_ARGS[@]}"; do
+    if (( expect_net_none )); then
+      if [[ "$arg" != "none" ]]; then
+        echo "!! --network 仅允许设为 none，拒绝: --network ${arg}" >&2
+        exit 2
+      fi
+      expect_net_none=0
+      continue
+    fi
+    case "$arg" in
+      --no-cache|--pull=false|--quiet|-q|--progress=*|--network=none) ;;
+      --network)
+        expect_net_none=1
+        ;;
+      --target|--target=*|--output|--output=*|-o|--build-arg|--build-arg=*|--cache-to|--cache-to=*|--secret|--secret=*|--ssh|--ssh=*)
+        echo "!! 不允许的额外 docker build 参数: ${arg}（防止覆盖保留参数或导出源码中间层）" >&2
+        exit 2
+        ;;
+      *)
+        echo "!! 拒绝不在白名单内的额外 docker build 参数: ${arg}" >&2
+        exit 2
+        ;;
+    esac
+  done
+  if (( expect_net_none )); then
+    echo "!! --network 缺少参数值（仅允许 none）" >&2
+    exit 2
+  fi
 fi
 
 CONF="${PROJECT_DIR}/pack.conf"
@@ -190,6 +206,9 @@ RENDERED_DOCKERFILE=""
 IID_FILE=""
 CONFIG_TOOL_TAG=""
 CAND_TAG=""
+KEY_TMP=""
+DELIVERY_TMP=""
+EVIDENCE_OUT=""
 
 cleanup() {
   local rc=$?
@@ -197,7 +216,10 @@ cleanup() {
          "${RENDERED_DOCKERFILE:-/nonexistent-kiln}" \
          "${MANIFEST_REQ:-/nonexistent-kiln}" \
          "${EXPECTED_MANIFEST:-/nonexistent-kiln}" \
-         "${IID_FILE:-/nonexistent-kiln}"
+         "${IID_FILE:-/nonexistent-kiln}" \
+         "${KEY_TMP:-/nonexistent-kiln}" \
+         "${DELIVERY_TMP:-/nonexistent-kiln}" \
+         "${EVIDENCE_OUT:-/nonexistent-kiln}"
   if [[ -n "${CONFIG_TOOL_TAG:-}" ]]; then
     docker image rm -f "$CONFIG_TOOL_TAG" >/dev/null 2>&1 || true
   fi
@@ -333,9 +355,15 @@ if [ "$CONFIG_ENCRYPT" = on ]; then
       echo "   加密配置（断网的一次性容器；底座须预装 cryptography）"
       if ! printf 'FROM %s\nRUN python -c "import cryptography"\n' "$BUILDER_BASE" \
         | docker build -q --network none --iidfile "$CONFIG_TOOL_IID" -t "$CONFIG_TOOL_TAG" - >/dev/null; then
-        echo "  [WARN] BUILDER_BASE 未预装 cryptography，本次工具镜像将联网安装；离线环境请预装或在打包机安装该库。" >&2
-        printf 'FROM %s\nRUN pip install --no-cache-dir cryptography\n' "$BUILDER_BASE" \
-          | docker build -q --iidfile "$CONFIG_TOOL_IID" -t "$CONFIG_TOOL_TAG" - >/dev/null
+        if [ "${KILN_ALLOW_ONLINE_TOOLS:-0}" = "1" ]; then
+          echo "  [WARN] BUILDER_BASE 未预装 cryptography，已按 KILN_ALLOW_ONLINE_TOOLS=1 联网安装。" >&2
+          printf 'FROM %s\nRUN pip install --no-cache-dir cryptography\n' "$BUILDER_BASE" \
+            | docker build -q --iidfile "$CONFIG_TOOL_IID" -t "$CONFIG_TOOL_TAG" - >/dev/null
+        else
+          rm -f "$CONFIG_TOOL_IID"
+          echo "!! BUILDER_BASE 未预装 cryptography，且默认离线构建禁止自动联网 pip install。请在 BUILDER_BASE/打包机预装 cryptography，或显式设置 KILN_ALLOW_ONLINE_TOOLS=1。" >&2
+          exit 2
+        fi
       fi
       CONFIG_TOOL_ID="$(cat "$CONFIG_TOOL_IID")"
       rm -f "$CONFIG_TOOL_IID"
@@ -477,8 +505,11 @@ if [ "$DELIVERY_MODE" = partitioned ]; then
   KILN_VERIFY_STRICT="$VERIFY_STRICT" \
   bash "${ENGINE_DIR}/verify_partitioned.sh" "$PROJECT_DIR" "$DELIVERY_TMP" || VERIFY_RC=$?
   if [ "$VERIFY_RC" -eq 0 ]; then
-    mkdir -p "$DELIVERY_DIR"
-    # 提交到正式目录：先写临时名再替换，失败保留旧版本。
+    python3 "${ENGINE_DIR}/manifest.py" validate-delivery-dir \
+      --delivery-dir "$DELIVERY_DIR" \
+      --src-abs "$SRC_ABS" \
+      --project-root "$PROJECT_DIR"
+    # 提交到正式目录：先写临时名再替换，失败保留旧版本；绝不盲删未纳管目录。
     COMMIT_TMP="${DELIVERY_DIR}.commit-$$"
     rm -rf "$COMMIT_TMP"
     mkdir -p "$COMMIT_TMP"
@@ -486,7 +517,8 @@ if [ "$DELIVERY_MODE" = partitioned ]; then
     if [ -f "$DELIVERY_TMP/policy.kpkg" ]; then
       cp -a "$DELIVERY_TMP/policy.kpkg" "$COMMIT_TMP/"
     fi
-    if [ -d "$DELIVERY_DIR" ] && [ -f "$DELIVERY_DIR/manifest.json" ]; then
+    printf 'kiln.delivery.v1\n' > "$COMMIT_TMP/.kiln-delivery"
+    if [ -d "$DELIVERY_DIR" ] && { [ -f "$DELIVERY_DIR/manifest.json" ] || [ -f "$DELIVERY_DIR/.kiln-delivery" ]; }; then
       OLD_DIR="${DELIVERY_DIR}.prev-$$"
       mv "$DELIVERY_DIR" "$OLD_DIR"
       if mv "$COMMIT_TMP" "$DELIVERY_DIR"; then
@@ -496,8 +528,12 @@ if [ "$DELIVERY_MODE" = partitioned ]; then
         echo "!! 提交交付目录失败，已保留旧版本" >&2
         VERIFY_RC=1
       fi
+    elif [ -d "$DELIVERY_DIR" ]; then
+      # validate-delivery-dir 已保证此时为空目录
+      rmdir "$DELIVERY_DIR"
+      mv "$COMMIT_TMP" "$DELIVERY_DIR"
     else
-      rm -rf "$DELIVERY_DIR"
+      mkdir -p "$(dirname "$DELIVERY_DIR")"
       mv "$COMMIT_TMP" "$DELIVERY_DIR"
     fi
     echo "== 完成 =="

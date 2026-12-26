@@ -103,3 +103,20 @@ train `tests/demo-train-partitioned/delivery`：
 检查范围：Runtime 最终文件系统、`runtime.tar` 全部层、配套包与清单中的策略标记、装配后真实业务。构建缓存和 builder 镜像不进入客户交付目录。
 
 保护边界：未取得外部密钥时，不应直接读到受保护源码、编译产物和策略配方。持有密钥、控制宿主机或读取已装配目录/运行内存时，本方案不能保证持续保密。不承诺二进制不可逆、已授权运行方看不到超参，或密钥可撤回。
+
+## v4.1 增量验证记录（基于 `8dc71eb`）
+
+- **收敛与减法**：三套重复验收脚本 `engine/verify_partitioned.sh`（250 行）、`profiles/serve/verify.sh`（225 行）、`profiles/train/verify.sh`（265 行）已由 740 行精简为 22 行薄包装，统一调用 `engine/verify_lib.py run-verify`。
+- **P0 修复**：
+  - P0-1：`evaluate_stop_result` 在 `running=True` 或 `timed_out=True` 时即使 `ExitCode=0` 也锁定 `FAIL`；serve `143` 仅在主动 SIGTERM 演练时允许；`kiln_cli.py stop` 在 inspect/stop/rm/cleanup 失败时返回非零且不打印 `stopped`。
+  - P0-2：`manifest.py` 拒绝 `PUBLIC_GLOBS` 与 `EXCLUDE_GLOBS`/`build_only` 冲突，新增三向视角 `verify_view_inventory`。
+  - P0-3：`verify_lib.py` 恢复 `scan_logs_and_checkpoints_for_leaks`（仅记录标记名，绝不打印值），支持嵌套 checkpoint glob 并拒绝父目录符号链接，新增 `check_required_coverage`。
+  - P0-4：`kiln_cli.py keygen` 使用 `O_CREAT | O_EXCL`（`0o600`）拒绝覆盖已有密钥与符号链接；`pack.sh` 默认离线禁止静默 `pip install cryptography`。
+  - P0-5：`manifest.py validate_delivery_dir` 拒绝 `/`、项目根及其祖先、符号链接与非空未纳管目录，`pack.sh` 提交前强制校验并写 `.kiln-delivery`，移除盲删 `rm -rf`。
+  - AAD 绑定：`partition.py` / `assemble.py` 移除 `seal_*` 覆写回退；`core` AAD 移除 `version` 以保障仅更新 Policy 时可字节级复用 Core，`policy` AAD 保留 `version`。
+- **异构硬件支持**：新增 `engine/runtime_spec.py`（纯标准库，`cpu|nvidia|ascend|kunlun|mthreads|metax|generic`），并接入 `kiln_cli.py start`（`--runtime-spec`、`--backend`、`--device-ids`、`--dry-run`）。
+- **零热路径审计**：加固 `tests/bench_hotpath.py`，拒绝缺失函数/重复定义/语法错误/空检查集假 PASS，支持类方法、`async def` 与别名导入。
+- **实测结果**：
+  - 本地 macOS（Python 3.13.18，无 Docker、无 `cryptography`）：`bash -n`、`py_compile`、`git diff --check` 通过；57/57 单元测试通过（`0.349s`）。
+  - 云端 VM（Python 3.11.2，`cryptography 38.0.4`，无 Docker）：44/44 单元测试通过（`0.110s`，含 `test_partition.py` 与 `test_kiln_config.py`）。
+  - 未执行项：`tests/test_kiln_init.py`（此前沙箱环境挂起/超时，本次未重跑）；Docker 端到端与 GPU/NPU 真实硬件 A/B/C 基准（当前环境无 Docker/GPU，标记 `NOT_RUN_NO_HARDWARE`）。

@@ -158,9 +158,11 @@ def _make_aad(role, format_version, app_name, version, compat_id):
         "role": role,
         "format": format_version,
         "app": app_name,
-        "version": version,
         "compat_id": compat_id,
     }
+    # Policy AAD 绑定 version 以防跨版本策略混装；Core AAD 不绑定 version，确保仅更新 Policy 时可字节级复用 Core。
+    if role == "policy":
+        obj["version"] = version
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
@@ -256,9 +258,6 @@ def pack_kpkg(
         "size": len(blob),
         "sha256": sha256_bytes(blob),
         "file_count": len(seen),
-        "seal_app": app_name,
-        "seal_version": version,
-        "seal_compat_id": compat_id,
     }
 
 
