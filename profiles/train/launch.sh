@@ -35,7 +35,7 @@ fi
 mkdir -p "${OUTPUT_DIR}" 2>/dev/null || true
 if [ ! -w "${OUTPUT_DIR}" ]; then
   echo "[kiln] 产物目录不可写: ${OUTPUT_DIR}" >&2
-  echo "[kiln] 挂卷时请确保属主可被容器内用户(uid $(id -u))写入，例如先 chmod 777 宿主目录，或用具名卷。" >&2
+  echo "[kiln] 挂卷时请将宿主目录属主/属组匹配容器运行用户(uid $(id -u))，或使用 Docker 具名卷 / --user <uid>:<gid>。" >&2
   exit 1
 fi
 
