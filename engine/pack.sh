@@ -109,7 +109,7 @@ EXCLUDE_GLOBS="${EXCLUDE_GLOBS:-}"
 PIP_REQUIREMENTS="${PIP_REQUIREMENTS:-}"
 PIP_INSTALL_ARGS="${PIP_INSTALL_ARGS:-}"
 if [[ -n "$(printf '%s\n' "$PIP_INSTALL_ARGS" | kiln_lines_with_url_credentials)" ]]; then
-  echo "!! PIP_INSTALL_ARGS 不能带账号密码（它会留在镜像历史里）。私有依赖的安全做法见 USAGE「私有依赖」。" >&2
+  echo "!! PIP_INSTALL_ARGS 不能带账号密码（它会留在镜像历史里）。私有依赖的安全做法见 SETUP.md「私有依赖」。" >&2
   exit 2
 fi
 
@@ -192,7 +192,7 @@ if [[ -n "$PIP_REQUIREMENTS" ]]; then
   fi
   REQ_CREDS="$(cd "$SRC_ABS" && kiln_requirements_credentials "$PIP_REQUIREMENTS")"
   if [[ -n "$REQ_CREDS" ]]; then
-    echo "!! 这些位置的地址带账号密码或令牌，它们会随镜像发出（私有依赖的安全做法见 USAGE「私有依赖」）:" >&2
+    echo "!! 这些位置的地址带账号密码或令牌，它们会随镜像发出（私有依赖的安全做法见 SETUP.md「私有依赖」）:" >&2
     printf '%s\n' "$REQ_CREDS" | sed 's/^/    /' >&2
     exit 2
   fi
