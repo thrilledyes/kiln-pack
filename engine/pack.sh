@@ -177,7 +177,11 @@ case "$CONFIG_ENCRYPT" in
     ;;
 esac
 
-SRC_ABS="$(cd "${PROJECT_DIR}/${SRC_DIR}" && pwd)"
+if [[ "$SRC_DIR" = /* ]]; then
+  SRC_ABS="$(cd "$SRC_DIR" && pwd)"
+else
+  SRC_ABS="$(cd "${PROJECT_DIR}/${SRC_DIR}" && pwd)"
+fi
 
 # 校验 OUTPUT_DIR 安全性（不能是 /、源码目录、工具目录或其祖先）
 python3 "${ENGINE_DIR}/manifest.py" validate-output-dir \
