@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import uuid
 from pathlib import Path
 
@@ -110,6 +111,9 @@ def _apply_runtime_ownership(inst_dir, runtime_uid, runtime_gid, use_group_read=
 def _resolve_permission_strategy(runtime_uid, runtime_gid):
     """返回 ('match'|'chown_all'|'group_read') 或在 Linux 上无权限时明确报错。"""
     if runtime_uid is None:
+        return "match"
+    if sys.platform == "darwin":
+        # macOS Docker Desktop 通过虚拟机层映射 bind-mount 权限，保持宿主最小权限即可
         return "match"
     runtime_uid = int(runtime_uid)
     runtime_gid = int(runtime_gid if runtime_gid is not None else runtime_uid)

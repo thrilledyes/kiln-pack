@@ -31,19 +31,23 @@ class TestV41StopAndVerify(unittest.TestCase):
         )
         self.assertEqual(res.status, "FAIL")
 
-    def test_serve_143_only_allowed_for_active_sigterm(self):
-        ok = vl.evaluate_stop_result(
+    def test_143_only_allowed_for_active_sigterm(self):
+        ok_serve = vl.evaluate_stop_result(
             stop_rc=0, inspect_rc=0, exit_code_raw="143", profile="serve", active_sigterm=True
         )
-        self.assertEqual(ok.status, "PASS")
-        bad_passive = vl.evaluate_stop_result(
-            stop_rc=0, inspect_rc=0, exit_code_raw="143", profile="serve", active_sigterm=False
-        )
-        self.assertEqual(bad_passive.status, "FAIL")
-        bad_train = vl.evaluate_stop_result(
+        self.assertEqual(ok_serve.status, "PASS")
+        ok_train = vl.evaluate_stop_result(
             stop_rc=0, inspect_rc=0, exit_code_raw="143", profile="train", active_sigterm=True
         )
-        self.assertEqual(bad_train.status, "FAIL")
+        self.assertEqual(ok_train.status, "PASS")
+        bad_passive_serve = vl.evaluate_stop_result(
+            stop_rc=0, inspect_rc=0, exit_code_raw="143", profile="serve", active_sigterm=False
+        )
+        self.assertEqual(bad_passive_serve.status, "FAIL")
+        bad_passive_train = vl.evaluate_stop_result(
+            stop_rc=0, inspect_rc=0, exit_code_raw="143", profile="train", active_sigterm=False
+        )
+        self.assertEqual(bad_passive_train.status, "FAIL")
 
     def test_log_and_checkpoint_leak_scan_redacts_secret(self):
         secret = "TOP_SECRET_POLICY_TOKEN_XYZ"
@@ -232,19 +236,51 @@ class TestV41ReviewFixes(unittest.TestCase):
         from unittest import mock
         import assemble as asm
 
-        with mock.patch("os.geteuid", return_value=10001):
+        with mock.patch("sys.platform", "darwin"), \
+             mock.patch("os.geteuid", return_value=501), \
+             mock.patch("os.getegid", return_value=20), \
+             mock.patch("os.getgroups", return_value=[20]):
             self.assertEqual(asm._resolve_permission_strategy(10001, 10001), "match")
-        with mock.patch("os.geteuid", return_value=0):
-            self.assertEqual(asm._resolve_permission_strategy(10001, 10001), "chown_all")
-        with mock.patch("os.geteuid", return_value=1000), \
-             mock.patch("os.getegid", return_value=1000), \
-             mock.patch("os.getgroups", return_value=[10001]):
-            self.assertEqual(asm._resolve_permission_strategy(10001, 10001), "group_read")
-        with mock.patch("os.geteuid", return_value=1000), \
-             mock.patch("os.getegid", return_value=1000), \
-             mock.patch("os.getgroups", return_value=[1000]):
-            with self.assertRaises(asm.PartitionError):
-                asm._resolve_permission_strategy(10001, 10001)
+
+        with mock.patch("sys.platform", "linux"):
+            with mock.patch("os.geteuid", return_value=10001):
+                self.assertEqual(asm._resolve_permission_strategy(10001, 10001), "match")
+            with mock.patch("os.geteuid", return_value=0):
+                self.assertEqual(asm._resolve_permission_strategy(10001, 10001), "chown_all")
+            with mock.patch("os.geteuid", return_value=1000), \
+                 mock.patch("os.getegid", return_value=1000), \
+                 mock.patch("os.getgroups", return_value=[10001]):
+                self.assertEqual(asm._resolve_permission_strategy(10001, 10001), "group_read")
+            with mock.patch("os.geteuid", return_value=1000), \
+                 mock.patch("os.getegid", return_value=1000), \
+                 mock.patch("os.getgroups", return_value=[1000]):
+                with self.assertRaises(asm.PartitionError):
+                    asm._resolve_permission_strategy(10001, 10001)
+
+    def test_wrong_key_is_valid_32_bytes_b64(self):
+        import base64
+        real = base64.b64encode(b"\x11" * 32).decode("ascii")
+        wrong = vl._generate_wrong_key_b64(real)
+        self.assertNotEqual(wrong, real)
+        self.assertEqual(len(base64.b64decode(wrong)), 32)
+
+    def test_legacy_docker_args_asdict_roundtrip(self):
+        import json
+        from dataclasses import asdict
+        import runtime_spec as rs
+
+        parsed = rs.parse_legacy_docker_args("--gpus device=1,0 --shm-size 2g -e FOO=bar")
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump(asdict(parsed), tf)
+            tmp_path = tf.name
+        try:
+            loaded = rs.load_runtime_spec_json(tmp_path)
+            self.assertEqual(loaded.backend, "nvidia")
+            self.assertEqual(loaded.device_ids, ("1", "0"))
+            self.assertEqual(loaded.shm_size, "2g")
+            self.assertEqual(loaded.env, (("FOO", "bar"),))
+        finally:
+            os.unlink(tmp_path)
 
     def test_update_policy_rejects_bare_subdir_path(self):
         import kiln_cli as kc

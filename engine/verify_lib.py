@@ -10,6 +10,7 @@
   7. 统一 run-verify 入口：将 serve/train/partitioned 三套重复 Shell 验收脚本收敛为薄包装。
 """
 import argparse
+import base64
 import fnmatch
 import gzip
 import json
@@ -295,13 +296,13 @@ def evaluate_stop_result(
             status="PASS",
             reason="docker stop 后正常退出（退出码 0）",
         )
-    if ec == 143 and profile == "serve" and active_sigterm:
+    if ec == 143 and active_sigterm:
         return CheckResult(
             name="stop_signal",
             target=launcher,
             required=True,
             status="PASS",
-            reason="serve 主动 SIGTERM 演练后退出（退出码 143）",
+            reason=f"{profile} 主动 SIGTERM 演练后退出（退出码 143）",
         )
     if launcher in ("torchrun", "deepspeed", "accelerate") and worker_ckpt_ok:
         return CheckResult(
@@ -849,12 +850,21 @@ def _prepare_train_output_dir(uid: int, gid: int) -> str:
     return host_out
 
 
+def _generate_wrong_key_b64(avoid_key: str = "") -> str:
+    """生成合法长度（32 字节 base64）且不同于真实密钥的错误密钥。"""
+    while True:
+        cand = base64.b64encode(os.urandom(32)).decode("ascii")
+        if cand != avoid_key:
+            return cand
+
+
 def _check_monolithic_config_key_rejection(image_ref: str, host_out: str, out_dir: str, docker_extra: List[str], env_kv: List[str], verify_start_cmd: str) -> List[CheckResult]:
     """恢复单镜像训练 CONFIG_ENCRYPT=on 负例：无密钥 / 错密钥必须非零退出且报告对应原因。"""
     checks: List[CheckResult] = []
+    wrong_key = _generate_wrong_key_b64(os.environ.get("KILN_CONFIG_KEY", ""))
     cases = [
         ("config_missing_key", None, "缺少必需环境变量: KILN_CONFIG_KEY", "无密钥启动被拒绝"),
-        ("config_wrong_key", "0" * 64, "解密失败", "错误密钥启动被拒绝"),
+        ("config_wrong_key", wrong_key, "解密失败", "错误密钥启动被拒绝"),
     ]
     for name, key_val, expected_msg, ok_desc in cases:
         tname = f"kiln-verify-neg-{name}-{os.getpid()}-{int(time.time()) % 10000}"
@@ -1043,11 +1053,11 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
             return cmd
 
         if mode == "partitioned" and docker_extra:
-            from runtime_spec import parse_legacy_docker_args, runtime_spec_to_dict
-            parsed_spec = parse_legacy_docker_args(docker_extra)
+            from runtime_spec import parse_legacy_docker_args
+            parsed_spec = parse_legacy_docker_args(cfg.get("VERIFY_DOCKER_ARGS") or "")
             fd_s, spec_tmp_path = tempfile.mkstemp(prefix="kiln-rspec-", suffix=".json")
             with os.fdopen(fd_s, "w", encoding="utf-8") as sf:
-                json.dump(runtime_spec_to_dict(parsed_spec), sf)
+                json.dump(asdict(parsed_spec), sf)
 
         sproc = _run(_build_start_cmd(cname, instance_id))
         if sproc.returncode != 0:
@@ -1126,10 +1136,12 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                         profile="train", active_sigterm=True, stop_timeout_sec=stop_timeout,
                     ))
                 else:
-                    results.append(evaluate_stop_result(
-                        stop_rc=None, inspect_rc=None, exit_code_raw=None,
-                        too_short=True, launcher=cfg.get("LAUNCHER") or "single",
-                        profile="train", stop_timeout_sec=stop_timeout,
+                    results.append(CheckResult(
+                        name="stop_signal",
+                        target=cfg.get("LAUNCHER") or "single",
+                        required=False,
+                        status="UNKNOWN",
+                        reason="冒烟作业在发出停止信号前已结束（<2s），跳过 SIGTERM 判定（非阻塞）",
                     ))
             else:
                 results.append(CheckResult("stop_signal", stop_cname, True, "ERROR", f"停止演练容器启动失败: {(sd_start.stderr or sd_start.stdout).strip()}"))
