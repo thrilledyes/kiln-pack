@@ -513,7 +513,7 @@ if [ "$DELIVERY_MODE" = partitioned ]; then
     --builder-base "$BUILDER_BASE"
     --runtime-base "$RUNTIME_BASE"
     --pip-requirements "$PIP_REQUIREMENTS"
-    --pip-install-args "$PIP_INSTALL_ARGS"
+    --pip-install-args="$PIP_INSTALL_ARGS"
     --runtime-uid "$RUNTIME_UID"
     --runtime-gid "$RUNTIME_GID"
     --expose-port "$EXPOSE_PORT"
@@ -546,40 +546,16 @@ if [ "$DELIVERY_MODE" = partitioned ]; then
   KILN_VERIFY_STRICT="$VERIFY_STRICT" \
   bash "${ENGINE_DIR}/verify_partitioned.sh" "$PROJECT_DIR" "$DELIVERY_TMP" || VERIFY_RC=$?
   if [ "$VERIFY_RC" -eq 0 ]; then
-    python3 "${ENGINE_DIR}/manifest.py" validate-delivery-dir \
+    python3 "${ENGINE_DIR}/manifest.py" commit-delivery \
+      --candidate "$DELIVERY_TMP" \
       --delivery-dir "$DELIVERY_DIR" \
       --src-abs "$SRC_ABS" \
-      --project-root "$PROJECT_DIR"
-    # 提交到正式目录：先写临时名再替换，失败保留旧版本；绝不盲删未纳管目录。
-    COMMIT_TMP="${DELIVERY_DIR}.commit-$$"
-    rm -rf "$COMMIT_TMP"
-    mkdir -p "$COMMIT_TMP"
-    cp -a "$DELIVERY_TMP/runtime.tar" "$DELIVERY_TMP/core.kpkg" "$DELIVERY_TMP/manifest.json" "$COMMIT_TMP/"
-    if [ -f "$DELIVERY_TMP/policy.kpkg" ]; then
-      cp -a "$DELIVERY_TMP/policy.kpkg" "$COMMIT_TMP/"
+      --project-root "$PROJECT_DIR" || VERIFY_RC=$?
+    if [ "$VERIFY_RC" -eq 0 ]; then
+      echo "== 完成 =="
+      echo "交付目录: $DELIVERY_DIR"
+      echo "runtime image: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_id"])' "$DELIVERY_DIR/manifest.json")"
     fi
-    printf 'kiln.delivery.v1\n' > "$COMMIT_TMP/.kiln-delivery"
-    if [ -d "$DELIVERY_DIR" ] && { [ -f "$DELIVERY_DIR/manifest.json" ] || [ -f "$DELIVERY_DIR/.kiln-delivery" ]; }; then
-      OLD_DIR="${DELIVERY_DIR}.prev-$$"
-      mv "$DELIVERY_DIR" "$OLD_DIR"
-      if mv "$COMMIT_TMP" "$DELIVERY_DIR"; then
-        rm -rf "$OLD_DIR"
-      else
-        mv "$OLD_DIR" "$DELIVERY_DIR"
-        echo "!! 提交交付目录失败，已保留旧版本" >&2
-        VERIFY_RC=1
-      fi
-    elif [ -d "$DELIVERY_DIR" ]; then
-      # validate-delivery-dir 已保证此时为空目录
-      rmdir "$DELIVERY_DIR"
-      mv "$COMMIT_TMP" "$DELIVERY_DIR"
-    else
-      mkdir -p "$(dirname "$DELIVERY_DIR")"
-      mv "$COMMIT_TMP" "$DELIVERY_DIR"
-    fi
-    echo "== 完成 =="
-    echo "交付目录: $DELIVERY_DIR"
-    echo "runtime image: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_id"])' "$DELIVERY_DIR/manifest.json")"
   else
     echo "== 分区构建成功，但验收未通过；未覆盖正式交付目录 ${DELIVERY_DIR} ==" >&2
   fi

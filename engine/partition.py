@@ -478,16 +478,57 @@ def update_policy_only(
     trusted_public_key_pem,
     new_version=None,
     expected_compat_id=None,
+    allow_policy_path_change=False,
 ):
-    """仅更新 Policy：复用完全相同的 runtime.tar、core.kpkg 和 compat_id，生成新的签名清单。"""
+    """仅更新 Policy：复用完全相同的 runtime.tar、core.kpkg 和 compat_id，生成新的签名清单。
+
+    安全保证（P01 / P02）：
+      - 绝不原地覆盖或修改 existing_delivery_dir（拒绝相同目录、父子嵌套目录或已存在非空目录）；
+      - 保留旧策略中已有的全部逻辑路径（禁止静默重命名或删减，除非显式 allow_policy_path_change=True）；
+      - 先在同文件系统临时目录构建并从磁盘回读验签通过后，再原子重命名到 out_delivery_dir。
+    """
     existing_dir = Path(existing_delivery_dir)
+    out_dir = Path(out_delivery_dir)
+    existing_real = existing_dir.resolve()
+    out_real = out_dir.resolve()
+
+    if out_real == existing_real:
+        raise PartitionError(f"update-policy 禁止原地覆盖原交付目录: {out_dir}")
+    if str(out_real).startswith(str(existing_real) + os.sep) or str(existing_real).startswith(str(out_real) + os.sep):
+        raise PartitionError(f"update-policy 禁止在原交付目录内/外嵌套输出: {out_dir} vs {existing_dir}")
+    if out_dir.is_symlink():
+        raise PartitionError(f"update-policy 输出目录不能是符号链接: {out_dir}")
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise PartitionError(f"update-policy 输出路径已存在且不是目录: {out_dir}")
+        if any(out_dir.iterdir()):
+            raise PartitionError(f"update-policy 输出目录已存在且非空，拒绝覆盖: {out_dir}")
+
     old_manifest = verify_delivery_bundle(
         existing_dir,
         trusted_public_key_pem,
         expected_compat_id=expected_compat_id,
     )
-    out_dir = Path(out_delivery_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # P02: 校验新策略保留旧策略中的必需逻辑路径
+    new_paths = {_validate_archive_relpath(rel) for rel, _ in new_policy_entries}
+    if old_manifest.get("has_policy") and not allow_policy_path_change:
+        old_pol_info = old_manifest["partitions"]["policy"]
+        old_files = unpack_kpkg_bytes(
+            kpkg_path=existing_dir / old_pol_info["file"],
+            key=policy_key,
+            role="policy",
+            app_name=old_manifest["app_name"],
+            version=old_manifest["version"],
+            compat_id=old_manifest["compat_id"],
+            expected_sha256=old_pol_info["sha256"],
+            expected_size=old_pol_info["size"],
+        )
+        missing_paths = sorted(set(old_files.keys()) - new_paths)
+        if missing_paths:
+            raise PartitionError(
+                f"update-policy 缺少原策略必需路径（禁止静默重命名或删减）: {missing_paths}"
+            )
 
     runtime_info = old_manifest["partitions"]["runtime"]
     core_info = old_manifest["partitions"]["core"]
@@ -495,40 +536,53 @@ def update_policy_only(
     app_name = old_manifest["app_name"]
     version = new_version or old_manifest["version"]
 
-    # 硬链接/复制未变产物并验证摘要不变
     import shutil
-    for info in (runtime_info, core_info):
-        src = existing_dir / info["file"]
-        dst = out_dir / info["file"]
-        if src.resolve() != dst.resolve():
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    cand_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.cand-", dir=str(out_dir.parent)))
+    try:
+        for info in (runtime_info, core_info):
+            src = existing_dir / info["file"]
+            dst = cand_dir / info["file"]
             shutil.copy2(src, dst)
-        if sha256_file(dst) != info["sha256"]:
-            raise PartitionError(f"复用产物摘要变化，中止: {info['file']}")
+            if sha256_file(dst) != info["sha256"]:
+                raise PartitionError(f"复用产物摘要变化，中止: {info['file']}")
 
-    pol_info = pack_kpkg(
-        entries=new_policy_entries,
-        out_path=out_dir / "policy.kpkg",
-        key=policy_key,
-        role="policy",
-        app_name=app_name,
-        version=version,
-        compat_id=compat_id,
-    )
-    new_manifest = build_signed_manifest(
-        app_name=app_name,
-        version=version,
-        profile=old_manifest["profile"],
-        compat_id=compat_id,
-        platform_info=old_manifest["platform"],
-        image_id=old_manifest["image_id"],
-        runtime_info=runtime_info,
-        core_info=core_info,
-        policy_info=pol_info,
-        private_key_pem=private_key_pem,
-        has_policy=True,
-    )
-    (out_dir / "manifest.json").write_text(
-        json.dumps(new_manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    return new_manifest
+        pol_info = pack_kpkg(
+            entries=new_policy_entries,
+            out_path=cand_dir / "policy.kpkg",
+            key=policy_key,
+            role="policy",
+            app_name=app_name,
+            version=version,
+            compat_id=compat_id,
+        )
+        new_manifest = build_signed_manifest(
+            app_name=app_name,
+            version=version,
+            profile=old_manifest["profile"],
+            compat_id=compat_id,
+            platform_info=old_manifest["platform"],
+            image_id=old_manifest["image_id"],
+            runtime_info=runtime_info,
+            core_info=core_info,
+            policy_info=pol_info,
+            private_key_pem=private_key_pem,
+            has_policy=True,
+        )
+        (cand_dir / "manifest.json").write_text(
+            json.dumps(new_manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (cand_dir / ".kiln-delivery").write_text("kiln.delivery.v1\n", encoding="utf-8")
+
+        # 落盘后用受信公钥独立回读校验
+        verify_delivery_bundle(cand_dir, trusted_public_key_pem, expected_compat_id=compat_id)
+
+        if out_dir.exists() and out_dir.is_dir() and not any(out_dir.iterdir()):
+            out_dir.rmdir()
+        os.rename(cand_dir, out_dir)
+        return new_manifest
+    except BaseException:
+        if cand_dir.exists():
+            shutil.rmtree(cand_dir, ignore_errors=True)
+        raise

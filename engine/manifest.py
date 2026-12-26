@@ -477,6 +477,17 @@ def build_expected_manifest(
     if core_policy_overlap:
         raise ManifestError(f"文件同时归属 Core 与 Policy（跨分区冲突）: {core_policy_overlap}")
 
+    # EXCLUDE_GLOBS 不得与受保护/策略/放行规则冲突（D02）
+    excl_core_conflict = sorted(excluded_explicit & protected_set)
+    if excl_core_conflict:
+        raise ManifestError(f"EXCLUDE_GLOBS 与 PROTECT_GLOBS 冲突（请移除重叠）: {excl_core_conflict}")
+    excl_pol_conflict = sorted(excluded_explicit & config_set)
+    if excl_pol_conflict:
+        raise ManifestError(f"EXCLUDE_GLOBS 与 CONFIG_GLOBS 冲突（请移除重叠）: {excl_pol_conflict}")
+    excl_keep_conflict = sorted(excluded_explicit & keep_set)
+    if excl_keep_conflict:
+        raise ManifestError(f"EXCLUDE_GLOBS 与 PACK_KEEP 冲突（请移除重叠）: {excl_keep_conflict}")
+
     # 分区模式分类
     public = []
     if delivery_mode == "partitioned":
@@ -563,18 +574,20 @@ def is_valid_extension_name(rel_so, expected_rel_py, extension_suffixes=None, so
     return True
 
 
-def verify_compiler_output(expected, actual, extension_suffixes=None, soabi=None):
+def verify_compiler_output(expected, actual, extension_suffixes=None, soabi=None, extract_dir=None):
     """独立核对 expected 清单与编译器 actual 清单。
 
     要求：
       - expected.protected 与 actual.sources 集合完全相等；
       - 每个目标恰有一个符合平台 EXTENSION_SUFFIXES / SOABI 的扩展；
-      - 映射中无重复产物路径、无源明文残留。
+      - 映射中无重复产物路径、无源明文残留；
+      - 若提供 artifacts 摘要记录且给出 extract_dir，核对磁盘字节 SHA-256 与大小（D03）。
     """
     errors = []
     exp_prot = set(expected.get("protected", []))
     act_sources = set(actual.get("sources", []))
     mapping = actual.get("mapping", {})
+    artifacts = actual.get("artifacts") if isinstance(actual.get("artifacts"), dict) else None
 
     missing = sorted(exp_prot - act_sources)
     extra = sorted(act_sources - exp_prot)
@@ -600,6 +613,22 @@ def verify_compiler_output(expected, actual, extension_suffixes=None, soabi=None
         if rel_so in seen_outputs:
             errors.append(f"重复的编译产物路径: {rel_so}")
         seen_outputs.add(rel_so)
+        if artifacts is not None:
+            rec = artifacts.get(rel_so)
+            if not isinstance(rec, dict):
+                errors.append(f"缺少编译产物摘要记录: {rel_so}")
+            else:
+                if rec.get("source") and normalize_rel_path(rec["source"]) != rel_py:
+                    errors.append(f"编译产物来源不匹配: {rel_so} 记录为 {rec.get('source')}，预期 {rel_py}")
+                if extract_dir:
+                    disk_path = os.path.join(extract_dir, rel_so)
+                    if not os.path.isfile(disk_path) or os.path.islink(disk_path):
+                        errors.append(f"编译产物缺失或非普通文件: {rel_so}")
+                    else:
+                        if rec.get("size") is not None and os.path.getsize(disk_path) != int(rec["size"]):
+                            errors.append(f"编译产物大小与摘要记录不符: {rel_so}")
+                        if rec.get("sha256") and sha256_file(disk_path) != rec["sha256"]:
+                            errors.append(f"编译产物 SHA-256 与摘要记录不符: {rel_so}")
 
     return errors
 
@@ -762,6 +791,101 @@ def _cmd_validate_delivery_dir(args):
     return 0
 
 
+def commit_delivery_dir(candidate_dir, delivery_dir, src_abs=None, project_root=None):
+    """带目标锁、同文件系统候选与防嵌套检查的安全交付目录提交（P07 / P08）。"""
+    import fcntl
+    import shutil
+    import tempfile
+    import time
+
+    norm = os.path.normpath(delivery_dir)
+    cand_src = Path(candidate_dir)
+    if not cand_src.is_dir():
+        raise ManifestError(f"候选交付目录不存在: {candidate_dir}")
+    for req in ("runtime.tar", "core.kpkg", "manifest.json"):
+        if not (cand_src / req).is_file():
+            raise ManifestError(f"候选交付目录缺少必需文件: {req}")
+
+    parent = Path(norm).parent
+    name = Path(norm).name
+    parent.mkdir(parents=True, exist_ok=True)
+    lock_path = parent / f".{name}.kiln-publish.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            # 受管符号链接指针：原子 rename 替换指针，绝不出现交付目录空窗
+            if os.path.islink(norm):
+                target = os.readlink(norm)
+                releases_root = parent / f".{name}.releases"
+                releases_root.mkdir(parents=True, exist_ok=True)
+                gen_name = f"gen-{time.time_ns()}-{os.getpid()}"
+                gen_dir = releases_root / gen_name
+                tmp_gen = Path(tempfile.mkdtemp(prefix=f".{name}.commit-", dir=str(releases_root)))
+                try:
+                    for fn in ("runtime.tar", "core.kpkg", "manifest.json", "policy.kpkg"):
+                        src_f = cand_src / fn
+                        if src_f.is_file():
+                            shutil.copy2(src_f, tmp_gen / fn)
+                    (tmp_gen / ".kiln-delivery").write_text("kiln.delivery.v1\n", encoding="utf-8")
+                    os.rename(tmp_gen, gen_dir)
+                except BaseException:
+                    shutil.rmtree(tmp_gen, ignore_errors=True)
+                    raise
+                tmp_link = parent / f".{name}.link-{os.getpid()}-{time.time_ns()}"
+                try:
+                    os.symlink(os.path.relpath(gen_dir, parent), tmp_link)
+                    os.replace(tmp_link, norm)
+                except BaseException:
+                    if os.path.lexists(tmp_link):
+                        os.unlink(tmp_link)
+                    raise
+                _ = target
+                return norm
+
+            validate_delivery_dir(norm, src_abs=src_abs, project_root=project_root)
+            commit_tmp = Path(tempfile.mkdtemp(prefix=f".{name}.commit-", dir=str(parent)))
+            try:
+                for fn in ("runtime.tar", "core.kpkg", "manifest.json", "policy.kpkg"):
+                    src_f = cand_src / fn
+                    if src_f.is_file():
+                        shutil.copy2(src_f, commit_tmp / fn)
+                (commit_tmp / ".kiln-delivery").write_text("kiln.delivery.v1\n", encoding="utf-8")
+
+                if os.path.isdir(norm):
+                    entries = os.listdir(norm)
+                    if not entries:
+                        os.rmdir(norm)
+                        os.rename(commit_tmp, norm)
+                    else:
+                        # 现有目录为受管实体目录：在锁内切换并保留 prev 供回滚，绝不嵌套或盲删
+                        old_dir = parent / f".{name}.prev-{os.getpid()}-{time.time_ns()}"
+                        os.rename(norm, old_dir)
+                        try:
+                            os.rename(commit_tmp, norm)
+                        except BaseException:
+                            os.rename(old_dir, norm)
+                            raise
+                else:
+                    os.rename(commit_tmp, norm)
+                return norm
+            except BaseException:
+                if commit_tmp.exists():
+                    shutil.rmtree(commit_tmp, ignore_errors=True)
+                raise
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def _cmd_commit_delivery(args):
+    commit_delivery_dir(
+        args.candidate,
+        args.delivery_dir,
+        src_abs=args.src_abs,
+        project_root=args.project_root,
+    )
+    return 0
+
+
 def _cmd_verify_actual(args):
     expected = json.loads(Path(args.expected).read_text(encoding="utf-8"))
     actual = json.loads(Path(args.actual).read_text(encoding="utf-8"))
@@ -793,6 +917,13 @@ def main(argv=None):
     p_del.add_argument("--src-abs", default=None)
     p_del.add_argument("--project-root", default=None)
     p_del.set_defaults(func=_cmd_validate_delivery_dir)
+
+    p_cd = sub.add_parser("commit-delivery", help="带锁且防嵌套地提交候选交付目录")
+    p_cd.add_argument("--candidate", required=True)
+    p_cd.add_argument("--delivery-dir", required=True)
+    p_cd.add_argument("--src-abs", default=None)
+    p_cd.add_argument("--project-root", default=None)
+    p_cd.set_defaults(func=_cmd_commit_delivery)
 
     p_va = sub.add_parser("verify-actual", help="独立核对 expected 与 actual 编译清单")
     p_va.add_argument("--expected", required=True)
