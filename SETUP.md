@@ -371,6 +371,7 @@ python3 engine/kiln_cli.py assemble /path/to/delivery \
 python3 engine/kiln_cli.py cleanup --base-dir /dev/shm --instance-id demo-01
 
 # 仅更新 Policy（复用完全相同的 runtime.tar、core.kpkg 与 compat_id）
+# 含子目录的策略文件必须显式写 rel=abs_path，避免被截断为文件名
 python3 engine/kiln_cli.py update-policy \
   --existing-dir /path/to/delivery-v1 \
   --out-dir /path/to/delivery-v2 \
@@ -380,7 +381,86 @@ python3 engine/kiln_cli.py update-policy \
   --trusted-pubkey /tmp/kiln-test-keys/manifest_trusted_public.pem \
   --version 1.0.1
 
+# 回收已退出或不存在容器对应的 /dev/shm 装配目录
+python3 engine/kiln_cli.py gc --base-dir /dev/shm
+
 # 热路径零保护调用 AST 审计与基准状态
 python3 tests/bench_hotpath.py audit --file tests/demo-serve-partitioned/main.py --func handle_request
 python3 tests/bench_hotpath.py bench-status
+```
+
+### Linux 与 macOS 权限差异
+
+- **macOS**（Docker Desktop）：虚拟机层自动映射 bind-mount 权限，装配策略为 `"match"`，保持宿主权限流程即可。
+- **Linux**：容器默认以非 root UID `10001` 运行；执行 `kiln_cli.py start` 的宿主用户必须是 `UID=10001`、`root` 或同 `GID` 成员（同组使用 `0o750` 目录 / `0o640` 策略文件），否则会直接报 `PartitionError` 以防容器运行时 `EACCES`。
+
+---
+
+## 四、不同版本硬件配置（RuntimeSpec）
+
+硬件与运行时参数统一由 `engine/runtime_spec.py` 的 `RuntimeSpec` 描述，在 `kiln_cli.py start` 中有三种配置方式：
+
+- **快捷参数**（适合 CPU / NVIDIA）：`--backend <名称> --device-ids <有序列表>`
+- **完整 JSON 文件**（适合国产卡、控制节点、NUMA/内存/SHM 等复杂约束）：`--runtime-spec runtime.json`
+- **旧版兼容**（仅验收阶段）：`pack.conf` 的 `VERIFY_DOCKER_ARGS` 会在分区验收中自动通过 `parse_legacy_docker_args` 转为临时 `RuntimeSpec`（仅白名单参数：`--gpus`、`-v`、`-e`、`--shm-size`、`--ipc`、`--user`、`--group-add`）
+
+### 内建硬件后端对照
+
+| `backend` | 映射方式 / 默认可见性环境变量 | 默认设备前缀与控制节点 | 当前验证等级 |
+|---|---|---|---|
+| `cpu` | 无设备（禁止传 `device_ids` / `devices` / `runtime_name`） | — | `ARGV_TESTED` |
+| `nvidia` | `--gpus device=<csv>`（保持输入顺序，支持非连续卡或 UUID） | 由 NVIDIA Container Toolkit 托管 | `ARGV_TESTED` |
+| `ascend` | `ASCEND_VISIBLE_DEVICES` 或显式设备映射 | `/dev/davinci*` + `/dev/davinci_manager`、`/dev/devmm_svm`、`/dev/hisi_hdc` | `CONFIG_ONLY` |
+| `kunlun` | `XPU_VISIBLE_DEVICES` 或显式设备映射 | `/dev/xpu*` + `/dev/xpuctrl` | `CONFIG_ONLY` |
+| `mthreads` | `MTHREADS_VISIBLE_DEVICES` 或显式设备映射 | `/dev/musa*` | `CONFIG_ONLY` |
+| `metax` | `METAX_VISIBLE_DEVICES` 或显式设备映射 | `/dev/dri/renderD*` + `/dev/mxcd` | `CONFIG_ONLY` |
+| `generic` | 自定义 `visible_env_name` / `runtime_name` / `devices` | 由 `runtime.json` 显式声明 | `CONFIG_ONLY` |
+
+### 配置示例
+
+**1. NVIDIA 指定非连续多卡 + 先预览脱敏参数**
+
+```bash
+python3 engine/kiln_cli.py start /path/to/delivery \
+  --trusted-pubkey /path/to/keys/manifest_trusted_public.pem \
+  --backend nvidia --device-ids 2,0 --dry-run
+```
+
+**2. 昇腾 / 国产卡（`runtime.json`）**
+
+```json
+{
+  "backend": "ascend",
+  "device_ids": ["0", "1"],
+  "mapping_mode": "device",
+  "devices": ["/dev/davinci0", "/dev/davinci1"],
+  "control_devices": ["/dev/davinci_manager", "/dev/devmm_svm", "/dev/hisi_hdc"],
+  "shm_size": "16g",
+  "expected_device_count": 2,
+  "mounts": [
+    {"source": "/data/models", "target": "/models", "readonly": true}
+  ]
+}
+```
+
+启动时传 `--runtime-spec runtime.json`。还支持 `cpus`、`memory`、`cpuset_cpus`、`cpuset_mems`、`ulimits`、`group_add`、`user`、`ipc`（`host` 需显式设 `"allow_host_ipc": true`）。
+
+### 跨版本与安全限制
+
+- **底座必须对齐**：不同架构（x86_64 / arm64）或 Python 小版本的 `.so` 不能混用；`manifest.json` 通过 `compat_id` 自动拦截混装。
+- **互斥与拦截**：`mapping_mode: "runtime"` 与显式 `devices` 列表互斥；拒绝 `--privileged`、整棵 `/dev`、`/var/run/docker.sock` 及覆盖 `/app`、`/run/kiln-policy` 或受保护环境变量。
+- **构建器限制**：自动安装编译器目前仅支持 `apt-get`；`yum`/`dnf` 底座（如 EulerOS / openEuler）需在 `BUILDER_BASE` 中预装 `gcc` 和 `Python.h`。
+
+---
+
+## 五、运行单元测试
+
+```bash
+# 不依赖 cryptography 的宿主单测
+python3 -m unittest tests/test_manifest.py tests/test_verify_lib.py \
+  tests/test_runtime_spec.py tests/test_v41_fixes.py \
+  tests/test_compile_protect.py tests/test_sensitive.py tests/test_shell_style.py -v
+
+# 需要 cryptography 的加解密与分区装配单测
+python3 -m unittest tests/test_partition.py tests/test_kiln_config.py -v
 ```
