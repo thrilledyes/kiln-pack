@@ -1,0 +1,6 @@
+# 受保护策略配置示例（仅用于演示与测试）
+# 实际运行只在启动初始化阶段读取一次，转为普通对象供业务使用。
+policy_canary: POLICY_CANARY_DO_NOT_LEAK_v4
+graph_buckets: [1, 2, 4, 8]
+max_batch_tokens: 4096
+score_bias: 0.25
