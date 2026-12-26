@@ -87,8 +87,22 @@ def _app_root():
 
 
 def load(rel, root=None):
-    """读取一份配置，返回明文 bytes。优先读密文，没有密文时读明文文件。"""
+    """读取一份配置，返回明文 bytes。
+
+    分区装配后优先读 KILN_POLICY_DIR 中的已校验策略文件。
+    CONFIG_ENCRYPT=on 时只接受密文或已装配策略，禁止回退到同名公开明文。
+    CONFIG_ENCRYPT=off 时保留原来的明文读取。
+    """
     rel = normalize_rel(rel)
+    policy_dir = os.environ.get("KILN_POLICY_DIR")
+    if policy_dir:
+        policy_path = os.path.join(policy_dir, rel)
+        if os.path.isfile(policy_path) and not os.path.islink(policy_path):
+            with open(policy_path, "rb") as f:
+                return f.read()
+        if os.environ.get("KILN_REQUIRE_POLICY", "") == "1":
+            raise KilnConfigError(f"受保护策略缺失，拒绝回退到公开明文: {rel}")
+
     root = root or _app_root()
     enc_path = os.path.join(root, rel + ENC_SUFFIX)
     if os.path.exists(enc_path):
@@ -98,7 +112,10 @@ def load(rel, root=None):
         with open(enc_path, "rb") as f:
             return decrypt_bytes(f.read(), parse_key(text), rel)
     plain_path = os.path.join(root, rel)
+    encrypt_on = os.environ.get("KILN_CONFIG_ENCRYPT", os.environ.get("CONFIG_ENCRYPT", "off")) == "on"
     if os.path.exists(plain_path):
+        if encrypt_on or os.environ.get("KILN_REQUIRE_POLICY", "") == "1":
+            raise KilnConfigError(f"配置加密已开启，拒绝读取公开明文: {rel}")
         with open(plain_path, "rb") as f:
             return f.read()
     raise KilnConfigError(f"找不到配置: {rel}")

@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# kiln-pack 通用打包脚本：读一份 pack.conf，产出“看不到源码、能跑、能查版本、能做验收”的镜像。
-# 用法: pack.sh <项目目录，含 pack.conf> [额外 docker build 参数...]
+# kiln-pack 通用打包脚本：读一份 pack.conf，产出“看不到源码、能跑、能查版本、能做验收”的交付物。
+# 用法: pack.sh <项目目录，含 pack.conf> [额外 docker build 参数（白名单）...]
 #
-# 引擎按 pack.conf 的 PROFILE 选一套“交付形态”：
-#   serve  —— 常驻推理服务（起服 + 健康检查 + 接口验收），见 profiles/serve/
-#   train  —— 训练作业（按 LAUNCHER 起训 + 冒烟训练验收），见 profiles/train/
-# 公共部分（两阶段构建、Cython 编译保护、机密扫描验收）由 engine/ + profiles/<p>/ 共享。
-#
-# 新增一个框架/项目时，通常只写一份新的 pack.conf；engine/ 与 profiles/ 一字不动。
-# 差异点集中在 pack.conf：PROFILE / 底座 / PROTECT_GLOBS / START_CMD / 验收相关项。
+# 支持两种交付形态（PROFILE=serve|train）和两种交付模式（DELIVERY_MODE=monolithic|partitioned）。
+# 未指定 DELIVERY_MODE 时默认 monolithic，兼容原单镜像用法。
 set -euo pipefail
 
 ENGINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,12 +20,46 @@ PROJECT_DIR="$(cd "$1" && pwd)"
 shift
 EXTRA_BUILD_ARGS=("$@")
 
+# 白名单校验额外 docker build 参数，防止绕过发布顺序、覆盖保留参数或导出含源码中间层。
+if ((${#EXTRA_BUILD_ARGS[@]})); then
+  expect_net_none=0
+  for arg in "${EXTRA_BUILD_ARGS[@]}"; do
+    if (( expect_net_none )); then
+      if [[ "$arg" != "none" ]]; then
+        echo "!! --network 仅允许设为 none，拒绝: --network ${arg}" >&2
+        exit 2
+      fi
+      expect_net_none=0
+      continue
+    fi
+    case "$arg" in
+      --no-cache|--pull=false|--quiet|-q|--progress=*|--network=none) ;;
+      --network)
+        expect_net_none=1
+        ;;
+      --target|--target=*|--output|--output=*|-o|--build-arg|--build-arg=*|--cache-to|--cache-to=*|--secret|--secret=*|--ssh|--ssh=*)
+        echo "!! 不允许的额外 docker build 参数: ${arg}（防止覆盖保留参数或导出源码中间层）" >&2
+        exit 2
+        ;;
+      *)
+        echo "!! 拒绝不在白名单内的额外 docker build 参数: ${arg}" >&2
+        exit 2
+        ;;
+    esac
+  done
+  if (( expect_net_none )); then
+    echo "!! --network 缺少参数值（仅允许 none）" >&2
+    exit 2
+  fi
+fi
+
 CONF="${PROJECT_DIR}/pack.conf"
 if [ ! -f "$CONF" ]; then
   echo "!! 找不到 $CONF" >&2
   exit 2
 fi
 
+# 仅在受信打包阶段读取经审核的本地 pack.conf。
 # shellcheck disable=SC1090
 source "$CONF"
 
@@ -41,8 +70,29 @@ source "$CONF"
 : "${SRC_DIR:?pack.conf 必须设置 SRC_DIR}"
 : "${START_CMD:?pack.conf 必须设置 START_CMD}"
 
-# PROFILE 默认 serve，兼容未声明 PROFILE 的旧推理配置。
 PROFILE="${PROFILE:-serve}"
+DELIVERY_MODE="${DELIVERY_MODE:-monolithic}"
+if [[ "$DELIVERY_MODE" == partitioned ]]; then
+  VERIFY_STRICT="${VERIFY_STRICT:-on}"
+else
+  VERIFY_STRICT="${VERIFY_STRICT:-off}"
+fi
+
+case "$DELIVERY_MODE" in
+  monolithic|partitioned) ;;
+  *)
+    echo "!! 未知 DELIVERY_MODE='${DELIVERY_MODE}'。支持: monolithic | partitioned。" >&2
+    exit 2
+    ;;
+esac
+case "$VERIFY_STRICT" in
+  on|off) ;;
+  *)
+    echo "!! 未知 VERIFY_STRICT='${VERIFY_STRICT}'。支持: on | off。" >&2
+    exit 2
+    ;;
+esac
+
 PROFILE_DIR="${REPO_ROOT}/profiles/${PROFILE}"
 if [ ! -d "$PROFILE_DIR" ]; then
   echo "!! 未知 PROFILE='${PROFILE}'，profiles/ 下可用: $(ls -1 "${REPO_ROOT}/profiles" 2>/dev/null | tr '\n' ' ')" >&2
@@ -54,20 +104,20 @@ if [ ! -f "${PROFILE_DIR}/Dockerfile" ] || [ ! -f "${PROFILE_DIR}/launch.sh" ] |
 fi
 
 PROTECT_GLOBS="${PROTECT_GLOBS:-}"
+PUBLIC_GLOBS="${PUBLIC_GLOBS:-}"
+EXCLUDE_GLOBS="${EXCLUDE_GLOBS:-}"
 PIP_REQUIREMENTS="${PIP_REQUIREMENTS:-}"
-# 透传给 pip install -r 的额外参数，默认空。比如 --require-hashes、--only-binary :all:。
 PIP_INSTALL_ARGS="${PIP_INSTALL_ARGS:-}"
-# 这个值走 --build-arg，会留在镜像历史里，所以带账号密码的索引地址不能写在这里。
 if [[ -n "$(printf '%s\n' "$PIP_INSTALL_ARGS" | kiln_lines_with_url_credentials)" ]]; then
   echo "!! PIP_INSTALL_ARGS 不能带账号密码（它会留在镜像历史里）。私有依赖的安全做法见 USAGE「私有依赖」。" >&2
   exit 2
 fi
+
 EXPOSE_PORT="${EXPOSE_PORT:-8000}"
-if [[ ! "$EXPOSE_PORT" =~ ^[0-9]+$ ]]; then
-  echo "!! EXPOSE_PORT 必须是端口号（当前 ${EXPOSE_PORT}）。" >&2
+if [[ ! "$EXPOSE_PORT" =~ ^[0-9]+$ ]] || (( EXPOSE_PORT < 1 || EXPOSE_PORT > 65535 )); then
+  echo "!! EXPOSE_PORT 必须是 1-65535 的端口号（当前 ${EXPOSE_PORT}）。" >&2
   exit 2
 fi
-# 运行用户的 uid/gid。挂载的模型或数据目录只有某个用户读得到时，改成那个 uid。不允许 root。
 RUNTIME_UID="${RUNTIME_UID:-10001}"
 RUNTIME_GID="${RUNTIME_GID:-$RUNTIME_UID}"
 if [[ ! "$RUNTIME_UID" =~ ^[1-9][0-9]*$ || ! "$RUNTIME_GID" =~ ^[1-9][0-9]*$ ]]; then
@@ -78,7 +128,6 @@ if [[ "${VERIFY_LOSS:-on}" != on && "${VERIFY_LOSS:-on}" != off ]]; then
   echo "!! 未知 VERIFY_LOSS='${VERIFY_LOSS}'。支持: on | off。" >&2
   exit 2
 fi
-# 容器启动后这段时间内健康检查失败不算数。要加载模型的服务调大，比如 10m。
 HEALTH_START_PERIOD="${HEALTH_START_PERIOD:-20s}"
 if [[ ! "$HEALTH_START_PERIOD" =~ ^[0-9]+(s|m|h)$ ]]; then
   echo "!! HEALTH_START_PERIOD 要写成 600s、10m 这样（当前 ${HEALTH_START_PERIOD}）。" >&2
@@ -88,36 +137,36 @@ HEALTHCHECK_CMD="${HEALTHCHECK_CMD:-true}"
 SECRET_MARKER="${SECRET_MARKER:-}"
 REQUIRED_ENV="${REQUIRED_ENV:-}"
 
-# --- train profile 专属项（serve 用不到，留默认空值即可） ---
-LAUNCHER="${LAUNCHER:-single}"            # single | torchrun | deepspeed | accelerate
-NPROC_PER_NODE="${NPROC_PER_NODE:-1}"     # 启动器的单机进程数
-TORCHRUN_ARGS="${TORCHRUN_ARGS:-}"        # 透传给 torchrun 的额外参数
-DEEPSPEED_ARGS="${DEEPSPEED_ARGS:-}"      # 透传给 deepspeed 的额外参数
-ACCELERATE_ARGS="${ACCELERATE_ARGS:-}"    # 透传给 accelerate launch 的额外参数
-OUTPUT_DIR="${OUTPUT_DIR:-/workspace/output}"  # 容器内产物目录（checkpoint/日志），运行时挂卷到宿主
-
-# --- 配置加密（train 专属）：on 时把 CONFIG_GLOBS 匹配的配置加密成 .enc，明文不进构建上下文 ---
-CONFIG_ENCRYPT="${CONFIG_ENCRYPT:-off}"
-CONFIG_GLOBS="${CONFIG_GLOBS:-}"
-# 框架只接受配置文件路径时，运行前解密到内存盘的配置（相对路径，空格分隔）。默认空，明文只在进程内存里。
-CONFIG_MATERIALIZE="${CONFIG_MATERIALIZE:-}"
-if [[ -n "$CONFIG_MATERIALIZE" && "$PROFILE" != train ]]; then
-  echo "!! CONFIG_MATERIALIZE 目前只支持 PROFILE=train（当前 ${PROFILE}）。" >&2
+LAUNCHER="${LAUNCHER:-single}"
+NPROC_PER_NODE="${NPROC_PER_NODE:-1}"
+if [[ ! "$NPROC_PER_NODE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "!! NPROC_PER_NODE 必须是正整数（当前 ${NPROC_PER_NODE}）。" >&2
   exit 2
 fi
+TORCHRUN_ARGS="${TORCHRUN_ARGS:-}"
+DEEPSPEED_ARGS="${DEEPSPEED_ARGS:-}"
+ACCELERATE_ARGS="${ACCELERATE_ARGS:-}"
+OUTPUT_DIR="${OUTPUT_DIR:-/workspace/output}"
+
+# 配置加密现已同时支持 serve 和 train。
+CONFIG_ENCRYPT="${CONFIG_ENCRYPT:-off}"
+CONFIG_GLOBS="${CONFIG_GLOBS:-}"
+CONFIG_MATERIALIZE="${CONFIG_MATERIALIZE:-}"
+PACK_KEEP="${PACK_KEEP:-}"
+
 case "$CONFIG_ENCRYPT" in
   off) ;;
   on)
-    if [ "$PROFILE" != train ]; then
-      echo "!! CONFIG_ENCRYPT=on 目前只支持 PROFILE=train（当前 ${PROFILE}）。" >&2
-      exit 2
-    fi
     if [ -z "$CONFIG_GLOBS" ]; then
       echo "!! CONFIG_ENCRYPT=on 时必须设置 CONFIG_GLOBS，例如 configs/*.yaml。" >&2
       exit 2
     fi
-    # 密钥只从环境变量读：写进 pack.conf 会进版本库，走 --build-arg 会留在镜像历史里。
-    if [ -z "$(printenv KILN_CONFIG_KEY 2>/dev/null)" ]; then
+    if [ "$DELIVERY_MODE" = partitioned ]; then
+      if [ -z "${KILN_POLICY_KEY_FILE:-}" ] && [ -z "$(printenv KILN_POLICY_KEY 2>/dev/null)" ]; then
+        echo "!! 分区模式 CONFIG_ENCRYPT=on 时必须提供 KILN_POLICY_KEY_FILE 或 KILN_POLICY_KEY。" >&2
+        exit 2
+      fi
+    elif [ -z "$(printenv KILN_CONFIG_KEY 2>/dev/null)" ]; then
       echo "!! CONFIG_ENCRYPT=on 时必须 export KILN_CONFIG_KEY（可用 openssl rand -base64 32 生成，自己保管好）。" >&2
       exit 2
     fi
@@ -130,12 +179,17 @@ esac
 
 SRC_ABS="$(cd "${PROJECT_DIR}/${SRC_DIR}" && pwd)"
 
-# 敏感文件默认不进构建上下文。确实要随镜像发出的（比如公开的 CA 证书）逐个写进 PACK_KEEP，
-# 只接受相对 SRC_DIR 的完整路径，不接受通配，免得一条规则把私钥也放行了。
-PACK_KEEP="${PACK_KEEP:-}"
-KEEP_ARGS=()
-# requirements 会随镜像发出，里面的凭据等于直接交给拿到镜像的人。
+# 校验 OUTPUT_DIR 安全性（不能是 /、源码目录、工具目录或其祖先）
+python3 "${ENGINE_DIR}/manifest.py" validate-output-dir \
+  --output-dir "$OUTPUT_DIR" \
+  --src-abs "$SRC_ABS"
+
+# requirements 凭据检查
 if [[ -n "$PIP_REQUIREMENTS" ]]; then
+  if [[ ! -f "${SRC_ABS}/${PIP_REQUIREMENTS}" ]]; then
+    echo "!! 声明的 PIP_REQUIREMENTS 不存在: ${PIP_REQUIREMENTS}" >&2
+    exit 2
+  fi
   REQ_CREDS="$(cd "$SRC_ABS" && kiln_requirements_credentials "$PIP_REQUIREMENTS")"
   if [[ -n "$REQ_CREDS" ]]; then
     echo "!! 这些位置的地址带账号密码或令牌，它们会随镜像发出（私有依赖的安全做法见 USAGE「私有依赖」）:" >&2
@@ -143,135 +197,175 @@ if [[ -n "$PIP_REQUIREMENTS" ]]; then
     exit 2
   fi
 fi
-set -f
-for rel in $PACK_KEEP; do
-  case "$rel" in
-    /*|..|../*|*/..|*/../*|*'*'*|*'?'*|*'['*)
-      echo "!! PACK_KEEP 只接受源码目录内的完整相对路径: ${rel}" >&2
-      exit 2
-      ;;
-    *) ;;
-  esac
-  if [[ ! -f "${SRC_ABS}/${rel}" || -L "${SRC_ABS}/${rel}" ]]; then
-    echo "!! PACK_KEEP 里的 '${rel}' 不是源码目录内的普通文件。" >&2
-    exit 2
-  fi
-  if ! kiln_sensitive_match "$rel"; then
-    echo "!! PACK_KEEP 里的 '${rel}' 没有命中敏感规则，不需要放行。" >&2
-    exit 2
-  fi
-  if kiln_sensitive_in_dir "$rel"; then
-    echo "!! ${rel} 在凭据目录里，不能放行，请把要发布的文件挪到别处。" >&2
-    exit 2
-  fi
-  KEEP_ARGS+=("--include=/${rel}")
-done
-set +f
 
-# 展开 CONFIG_GLOBS，每行输出一个相对路径。任何一条有问题都中止，宁可打包失败也不让明文漏进镜像。
-expand_config_globs() (
-  cd "$SRC_ABS" || exit 1
-  for pat in $CONFIG_GLOBS; do
-    case "$pat" in
-      *'**'*)
-        # macOS 自带 bash 3.2 没有 globstar，** 会被当成 * 悄悄少配，深层明文就进镜像了。
-        echo "!! CONFIG_GLOBS 不支持 **，请逐层写明: ${pat}" >&2
-        exit 2
-        ;;
-      /*|..|../*|*/..|*/../*)
-        echo "!! CONFIG_GLOBS 必须是源码目录内的相对路径: ${pat}" >&2
-        exit 2
-        ;;
-    esac
-    matched=0
-    for f in $pat; do
-      [ -e "$f" ] || [ -L "$f" ] || continue
-      if [ -L "$f" ] || [ ! -f "$f" ]; then
-        echo "!! CONFIG_GLOBS 匹配到的不是普通文件: ${f}" >&2
-        exit 2
-      fi
-      printf '%s\n' "${f#./}"
-      matched=1
-    done
-    if [ "$matched" = 0 ]; then
-      echo "!! CONFIG_GLOBS 的 '${pat}' 没有匹配到文件。" >&2
-      exit 2
-    fi
-  done
-)
+# 唯一文件选择与路径安全校验：由 manifest.py 一次性完成，消除 Shell 两次展开与 ** 误判。
+MANIFEST_REQ=""
+EXPECTED_MANIFEST=""
+BUILD_CTX=""
+RENDERED_DOCKERFILE=""
+IID_FILE=""
+CONFIG_TOOL_TAG=""
+CAND_TAG=""
+KEY_TMP=""
+DELIVERY_TMP=""
+EVIDENCE_OUT=""
 
-CONFIG_FILES=()
-CONFIG_EXCLUDES=()
-if [ "$CONFIG_ENCRYPT" = on ]; then
-  CONFIG_LIST="$(expand_config_globs)"
-  while IFS= read -r f; do
-    CONFIG_FILES+=("$f")
-    CONFIG_EXCLUDES+=("--exclude=/${f}")
-  done <<KILN_CONFIG_EOF
-$(printf '%s\n' "$CONFIG_LIST" | sort -u)
-KILN_CONFIG_EOF
-  for rel in $CONFIG_MATERIALIZE; do
-    if ! printf '%s\n' "$CONFIG_LIST" | grep -qxF -- "$rel"; then
-      echo "!! CONFIG_MATERIALIZE 里的 '${rel}' 不在 CONFIG_GLOBS 匹配到的文件里。" >&2
-      exit 2
-    fi
-  done
-fi
+cleanup() {
+  local rc=$?
+  rm -rf "${BUILD_CTX:-/nonexistent-kiln}" \
+         "${RENDERED_DOCKERFILE:-/nonexistent-kiln}" \
+         "${MANIFEST_REQ:-/nonexistent-kiln}" \
+         "${EXPECTED_MANIFEST:-/nonexistent-kiln}" \
+         "${IID_FILE:-/nonexistent-kiln}" \
+         "${KEY_TMP:-/nonexistent-kiln}" \
+         "${DELIVERY_TMP:-/nonexistent-kiln}" \
+         "${EVIDENCE_OUT:-/nonexistent-kiln}"
+  if [[ -n "${CONFIG_TOOL_TAG:-}" ]]; then
+    docker image rm -f "$CONFIG_TOOL_TAG" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${CAND_TAG:-}" && "$rc" -ne 0 ]]; then
+    docker image rm -f "$CAND_TAG" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
 
-BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-$(( RANDOM % 9000 + 1000 ))"
+MANIFEST_REQ="$(mktemp)"
+EXPECTED_MANIFEST="$(mktemp)"
+
+python3 - "$ENGINE_DIR" "$MANIFEST_REQ" "$SRC_ABS" "$APP_NAME" "$VERSION" "$PROFILE" "$DELIVERY_MODE" "$CONFIG_ENCRYPT" "$START_CMD" "$PROTECT_GLOBS" "$CONFIG_GLOBS" "$PUBLIC_GLOBS" "$PACK_KEEP" "$EXCLUDE_GLOBS" "$CONFIG_MATERIALIZE" <<'PYEOF'
+import json, sys
+engine, out, src_abs, app_name, version, profile, delivery_mode, cfg_enc, start_cmd = sys.argv[1:10]
+protect, config, public, keep, exclude, mat = sys.argv[10:16]
+sys.path.insert(0, engine)
+from manifest import parse_pack_conf_globs
+payload = {
+    "src_abs": src_abs,
+    "app_name": app_name,
+    "version": version,
+    "profile": profile,
+    "delivery_mode": delivery_mode,
+    "config_encrypt": (cfg_enc == "on"),
+    "start_cmd": start_cmd,
+    "protect_globs": parse_pack_conf_globs(protect, src_abs),
+    "config_globs": parse_pack_conf_globs(config, src_abs),
+    "public_globs": parse_pack_conf_globs(public, src_abs),
+    "pack_keep": parse_pack_conf_globs(keep, src_abs),
+    "exclude_globs": parse_pack_conf_globs(exclude, src_abs),
+    "config_materialize": parse_pack_conf_globs(mat, src_abs),
+    "strict_partition": (delivery_mode == "partitioned"),
+}
+with open(out, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
+PYEOF
+
+python3 "${ENGINE_DIR}/manifest.py" build \
+  --input-json "$MANIFEST_REQ" \
+  --output "$EXPECTED_MANIFEST"
+
+BUILD_ID="$(date -u +%Y%m%d%H%M%S)-$(( RANDOM % 9000 + 1000 ))-$$"
 BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 IMAGE_TAG="${APP_NAME}:${VERSION}"
+CAND_TAG="kiln-cand-${APP_NAME}-${BUILD_ID}"
+IID_FILE="$(mktemp)"
 
 echo "== kiln-pack =="
-echo "profile    : $PROFILE"
-echo "项目目录   : $PROJECT_DIR"
-echo "源码目录   : $SRC_ABS"
-echo "镜像标签   : $IMAGE_TAG"
-echo "build_id   : $BUILD_ID"
-echo "runtime 底座: $RUNTIME_BASE"
-echo "builder 底座: $BUILDER_BASE"
-[ "$PROFILE" = train ] && echo "launcher   : $LAUNCHER (nproc=$NPROC_PER_NODE)"
-[ "$PROFILE" = train ] && echo "配置加密   : $CONFIG_ENCRYPT"
+echo "profile       : $PROFILE"
+echo "delivery_mode : $DELIVERY_MODE"
+echo "verify_strict : $VERIFY_STRICT"
+echo "项目目录      : $PROJECT_DIR"
+echo "源码目录      : $SRC_ABS"
+echo "目标标签      : $IMAGE_TAG"
+echo "候选标签      : $CAND_TAG"
+echo "build_id      : $BUILD_ID"
+echo "runtime 底座  : $RUNTIME_BASE"
+echo "builder 底座  : $BUILDER_BASE"
+[ "$PROFILE" = train ] && echo "launcher      : $LAUNCHER (nproc=$NPROC_PER_NODE)"
+echo "配置加密      : $CONFIG_ENCRYPT"
 if [[ -n "$CONFIG_MATERIALIZE" ]]; then
-  echo "  [WARN] 开了 CONFIG_MATERIALIZE：作业期间这些配置的明文在 /dev/shm，能进容器的人可以直接读到: ${CONFIG_MATERIALIZE}" >&2
+  echo "  [WARN] 开了 CONFIG_MATERIALIZE：运行期间这些配置的明文在 /dev/shm，能进容器的人可以直接读到: ${CONFIG_MATERIALIZE}" >&2
 fi
 echo
 
-# 用临时构建上下文，避免污染/依赖源码目录本身的 .dockerignore 之类的东西，
-# 也方便把 .git、证据目录等排除在外。
+if [[ "$PROFILE" == serve && -n "$CONFIG_MATERIALIZE" ]]; then
+  echo "!! PROFILE=serve 暂不支持 CONFIG_MATERIALIZE（启动脚本未实现物化），请移除该配置或改用内存读取 kiln_config。" >&2
+  exit 2
+fi
+
 BUILD_CTX="$(mktemp -d)"
 RENDERED_DOCKERFILE="$(mktemp)"
-trap 'rm -rf "$BUILD_CTX" "$RENDERED_DOCKERFILE"' EXIT
 
-echo "-- 1/3 复制构建上下文（排除 .git / 证据目录 / 预编译产物 / 敏感文件）"
-DROPPED="$(cd "$SRC_ABS" && find . -name .git -prune -o \( "${KILN_SENSITIVE_FIND_ARGS[@]}" \) -print 2>/dev/null | sed 's|^\./||' || true)"
-if [[ -n "$DROPPED" ]]; then
-  while IFS= read -r rel; do
-    case " $(printf '%s' "$PACK_KEEP" | tr '\n\t' '  ') " in
-      *" ${rel} "*) echo "  [WARN] PACK_KEEP 放行，这个敏感文件会进镜像: ${rel}" >&2 ;;
-      *) echo "  [WARN] 敏感文件不会进镜像（确实要带上就写进 PACK_KEEP）: ${rel}" >&2 ;;
-    esac
-  done <<<"$DROPPED"
+echo "-- 1/3 复制构建上下文（由 manifest.py expected 清单驱动，排除敏感/越界/明文配置/EXCLUDE_GLOBS）"
+# 保留打包机上的私有 expected 清单副本（含完整源快照与 SHA-256），不进入客户侧交付物。
+KEEP_ARGS=()
+CONFIG_EXCLUDES=()
+CONFIG_FILES=()
+EXCLUDED_ARGS=()
+PROTECTED_SO_EXCLUDES=()
+while IFS= read -r rel; do
+  [ -n "$rel" ] && KEEP_ARGS+=("--include=/${rel}")
+done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["pack_keep"]))' "$EXPECTED_MANIFEST")
+
+while IFS= read -r rel; do
+  [ -n "$rel" ] || continue
+  CONFIG_FILES+=("$rel")
+  CONFIG_EXCLUDES+=("--exclude=/${rel}")
+done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["policy"]))' "$EXPECTED_MANIFEST")
+
+while IFS= read -r rel; do
+  [ -n "$rel" ] && EXCLUDED_ARGS+=("--exclude=/${rel}")
+done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("excluded_explicit", [])))' "$EXPECTED_MANIFEST")
+
+while IFS= read -r rel; do
+  [ -n "$rel" ] || continue
+  base="${rel%.py}"
+  PROTECTED_SO_EXCLUDES+=("--exclude=/${base}.so" "--exclude=/${base}.*.so")
+done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("protected", [])))' "$EXPECTED_MANIFEST")
+
+# 单镜像模式提示未被 PROTECT_GLOBS 命中的 .py 文件（避免新增模块静默明文发出）
+if [ "$DELIVERY_MODE" = monolithic ]; then
+  UNPROT_PY="$(python3 - "$EXPECTED_MANIFEST" <<'PYEOF'
+import json, sys
+exp = json.load(open(sys.argv[1], encoding="utf-8"))
+pub = exp.get("public", [])
+unprot = [p for p in pub if p.endswith(".py") and p.rsplit("/", 1)[-1] not in ("__init__.py", "__main__.py")]
+print("\n".join(unprot[:20]))
+PYEOF
+)"
+  if [ -n "$UNPROT_PY" ]; then
+    echo "  [WARN] 单镜像模式以下 .py 未匹配 PROTECT_GLOBS，将以明文进入镜像:" >&2
+    printf '%s\n' "$UNPROT_PY" | sed 's/^/    /' >&2
+  fi
 fi
-# 排除源码树里的预编译产物（.so/.pyd/.pyc）：它们应在 builder 阶段由 .py 重新编译。
-# 源树里的旧 .so 会被原样带进镜像，可能残留已从 .py 删除的旧密钥（这个坑踩过，见教程）。
-# rsync 按顺序取第一条匹配的规则，所以 PACK_KEEP 要排在所有排除规则前面。
+
 rsync -a \
   ${KEEP_ARGS[@]+"${KEEP_ARGS[@]}"} \
   "${KILN_SENSITIVE_RSYNC_ARGS[@]}" \
-  --exclude='.git' \
-  --exclude='.git/***' \
-  --exclude='evidence/***' \
-  --exclude='experiments/***' \
+  --exclude='/.git' \
+  --exclude='/.git/***' \
+  --exclude='/delivery' \
+  --exclude='/delivery/***' \
+  --exclude='/evidence' \
+  --exclude='/evidence/***' \
+  --exclude='/experiments' \
+  --exclude='/experiments/***' \
   --exclude='__pycache__/***' \
   --exclude='*.pyc' \
-  --exclude='*.so' \
-  --exclude='*.pyd' \
-  --exclude='pack.conf' \
+  --exclude='*.pyo' \
+  --exclude='/pack.conf' \
+  ${EXCLUDED_ARGS[@]+"${EXCLUDED_ARGS[@]}"} \
+  ${PROTECTED_SO_EXCLUDES[@]+"${PROTECTED_SO_EXCLUDES[@]}"} \
   ${CONFIG_EXCLUDES[@]+"${CONFIG_EXCLUDES[@]}"} \
   "${SRC_ABS}/" "${BUILD_CTX}/"
 
 mkdir -p "${BUILD_CTX}/.kiln"
+# 仅写入受保护目标列表 JSON 给 compile_protect.py（不含 src_snapshot 摘要，避免内部清单外泄）
+python3 - "$EXPECTED_MANIFEST" "${BUILD_CTX}/.kiln/protected-targets.json" <<'PYEOF'
+import json, sys
+exp = json.load(open(sys.argv[1], encoding="utf-8"))
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump({"protected": exp["protected"]}, f, ensure_ascii=False, indent=2)
+PYEOF
+
 if [ "$CONFIG_ENCRYPT" = on ]; then
   for f in "${CONFIG_FILES[@]}"; do
     if [ -e "${BUILD_CTX}/${f}" ]; then
@@ -279,34 +373,55 @@ if [ "$CONFIG_ENCRYPT" = on ]; then
       exit 1
     fi
   done
-  # 没被 CONFIG_GLOBS 覆盖的配置会以明文进镜像，提醒一声；有些确实不需要加密，所以不中止。
-  UNENCRYPTED="$(cd "$BUILD_CTX" && find . -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.json' \) | sed 's|^\./||')"
+  UNENCRYPTED="$(cd "$BUILD_CTX" && find . -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.json' \) ! -path './.kiln/*' | sed 's|^\./||')"
   if [ -n "$UNENCRYPTED" ]; then
     echo "  [WARN] 这些配置不在 CONFIG_GLOBS 里，会以明文进镜像:" >&2
     printf '%s\n' "$UNENCRYPTED" | sed 's/^/    /' >&2
   fi
-  # 加密放在一次性容器里做：打包机不用装 cryptography；容器断网，密钥和明文只在这一步出现，
-  # 工具镜像由没有上下文的 Dockerfile 构建，所以两者都不会进任何镜像层或构建缓存。
-  echo "   加密配置（断网的一次性容器）"
-  printf 'FROM %s\nRUN pip install --no-cache-dir cryptography\n' "$BUILDER_BASE" \
-    | docker build -q -t kiln-config-tool:local - >/dev/null
-  docker run --rm --network none \
-    --user "$(id -u):$(id -g)" \
-    -e KILN_CONFIG_KEY \
-    -e PYTHONDONTWRITEBYTECODE=1 \
-    -v "${SRC_ABS}:/kiln/in:ro" \
-    -v "${BUILD_CTX}:/kiln/out" \
-    -v "${ENGINE_DIR}:/kiln/tool:ro" \
-    kiln-config-tool:local \
-    python /kiln/tool/encrypt_config.py /kiln/in /kiln/out "${CONFIG_FILES[@]}"
-  printf '%s\n' "${CONFIG_FILES[@]}" > "${BUILD_CTX}/.kiln/config.list"
+  if [ "$DELIVERY_MODE" = partitioned ]; then
+    echo "   分区模式：策略明文留在构建侧，稍后封装进 policy.kpkg"
+  else
+    # 优先在打包机本地加密，避免为一次性工具镜像联网安装 cryptography。
+    if python3 -c "import cryptography" >/dev/null 2>&1; then
+      echo "   加密配置（打包机本地，密钥不进 docker build）"
+      python3 "${ENGINE_DIR}/encrypt_config.py" "$SRC_ABS" "$BUILD_CTX" "${CONFIG_FILES[@]}"
+    else
+      CONFIG_TOOL_TAG="kiln-config-tool:${BUILD_ID}"
+      CONFIG_TOOL_IID="$(mktemp)"
+      echo "   加密配置（断网的一次性容器；底座须预装 cryptography）"
+      if ! printf 'FROM %s\nRUN python -c "import cryptography"\n' "$BUILDER_BASE" \
+        | docker build -q --network none --iidfile "$CONFIG_TOOL_IID" -t "$CONFIG_TOOL_TAG" - >/dev/null; then
+        if [ "${KILN_ALLOW_ONLINE_TOOLS:-0}" = "1" ]; then
+          echo "  [WARN] BUILDER_BASE 未预装 cryptography，已按 KILN_ALLOW_ONLINE_TOOLS=1 联网安装。" >&2
+          printf 'FROM %s\nRUN pip install --no-cache-dir cryptography\n' "$BUILDER_BASE" \
+            | docker build -q --iidfile "$CONFIG_TOOL_IID" -t "$CONFIG_TOOL_TAG" - >/dev/null
+        else
+          rm -f "$CONFIG_TOOL_IID"
+          echo "!! BUILDER_BASE 未预装 cryptography，且默认离线构建禁止自动联网 pip install。请在 BUILDER_BASE/打包机预装 cryptography，或显式设置 KILN_ALLOW_ONLINE_TOOLS=1。" >&2
+          exit 2
+        fi
+      fi
+      CONFIG_TOOL_ID="$(cat "$CONFIG_TOOL_IID")"
+      rm -f "$CONFIG_TOOL_IID"
+      docker run --rm --network none \
+        --user "$(id -u):$(id -g)" \
+        -e KILN_CONFIG_KEY \
+        -e PYTHONDONTWRITEBYTECODE=1 \
+        -v "${SRC_ABS}:/kiln/in:ro" \
+        -v "${BUILD_CTX}:/kiln/out" \
+        -v "${ENGINE_DIR}:/kiln/tool:ro" \
+        "$CONFIG_TOOL_ID" \
+        python /kiln/tool/encrypt_config.py /kiln/in /kiln/out "${CONFIG_FILES[@]}"
+    fi
+    printf '%s\n' "${CONFIG_FILES[@]}" > "${BUILD_CTX}/.kiln/config.list"
+  fi
 fi
-# train 镜像里的配置读取助手：不管加不加密，项目代码都用同样的方式读配置。
+
+# serve 和 train 均放入 kiln_config.py，统一配置读取路径。
+mkdir -p "${BUILD_CTX}/.kiln/lib"
+cp "${ENGINE_DIR}/kiln_config.py" "${BUILD_CTX}/.kiln/lib/kiln_config.py"
+
 if [ "$PROFILE" = train ]; then
-  mkdir -p "${BUILD_CTX}/.kiln/lib"
-  cp "${ENGINE_DIR}/kiln_config.py" "${BUILD_CTX}/.kiln/lib/kiln_config.py"
-  # 训练依赖动辄几个 GB，单独放一份给 Dockerfile 提前安装，这样缓存只跟 requirements 的内容有关，
-  # 改代码、重新加密配置都不用重装。里面有相对路径时提前装会找不到文件，留空，退回代码就位后再装。
   : > "${BUILD_CTX}/.kiln/pip-requirements.txt"
   REQ_FILE="${BUILD_CTX}/${PIP_REQUIREMENTS}"
   if [[ -n "$PIP_REQUIREMENTS" && -f "$REQ_FILE" ]] \
@@ -314,31 +429,31 @@ if [ "$PROFILE" = train ]; then
     cp "$REQ_FILE" "${BUILD_CTX}/.kiln/pip-requirements.txt"
   fi
 fi
-# 公共：编译保护助手（builder 阶段用）
+
 cp "${ENGINE_DIR}/compile_protect.py" "${BUILD_CTX}/.kiln/compile_protect.py"
-# 公共：容器的 PID 1（把停止信号转给作业），以及启动前的环境检查
 cp "${ENGINE_DIR}/kiln_init.py" "${BUILD_CTX}/.kiln/kiln_init.py"
 cp "${ENGINE_DIR}/runtime_env.sh" "${BUILD_CTX}/.kiln/runtime_env.sh"
-# profile 专属：启动入口 +（serve 才有的）健康检查入口
 cp "${PROFILE_DIR}/launch.sh" "${BUILD_CTX}/.kiln/launch.sh"
 if [ -f "${PROFILE_DIR}/healthcheck.sh" ]; then
   cp "${PROFILE_DIR}/healthcheck.sh" "${BUILD_CTX}/.kiln/healthcheck.sh"
 fi
 printf '%s\n' "$START_CMD" > "${BUILD_CTX}/.kiln/start_cmd.sh"
 printf '%s\n' "$HEALTHCHECK_CMD" > "${BUILD_CTX}/.kiln/health_cmd.sh"
-# 运行必需的 env 清单（每行一个），launch.sh 起服/起训前据此校验，缺失即拒绝启动
-set -f  # 关文件名通配，避免 env 名含特殊字符时被 glob 展开
+
+set -f
 printf '%s\n' ${REQUIRED_ENV:-} > "${BUILD_CTX}/.kiln/required_env.list"
 set +f
-[ "$CONFIG_ENCRYPT" = on ] && echo KILN_CONFIG_KEY >> "${BUILD_CTX}/.kiln/required_env.list"
-# profile 运行期配置（launch.sh 在镜像内用 /bin/sh source 它决定怎么起）。
-# 启动器参数是用户写的自由文本，可能带单引号，转义后才能安全 source。
+if [ "$CONFIG_ENCRYPT" = on ] && [ "$DELIVERY_MODE" != partitioned ]; then
+  echo KILN_CONFIG_KEY >> "${BUILD_CTX}/.kiln/required_env.list"
+fi
+
 sh_quote() {
   local value="$1"
   printf "'%s'" "$(printf '%s' "$value" | sed "s/'/'\\\\''/g")"
 }
 {
   printf 'PROFILE=%s\n' "$(sh_quote "$PROFILE")"
+  printf 'DELIVERY_MODE=%s\n' "$(sh_quote "$DELIVERY_MODE")"
   printf 'LAUNCHER=%s\n' "$(sh_quote "$LAUNCHER")"
   printf 'NPROC_PER_NODE=%s\n' "$(sh_quote "$NPROC_PER_NODE")"
   printf 'TORCHRUN_ARGS=%s\n' "$(sh_quote "$TORCHRUN_ARGS")"
@@ -350,14 +465,130 @@ sh_quote() {
 } > "${BUILD_CTX}/.kiln/profile.conf"
 chmod +x "${BUILD_CTX}/.kiln/"*.sh
 
-# healthcheck.sh（serve）是 HEALTHCHECK 的入口（Dockerfile 里 CMD 指向它），
-# 它只负责 exec 上面渲染自 pack.conf HEALTHCHECK_CMD 的 health_cmd.sh。
+if [ "$DELIVERY_MODE" = partitioned ]; then
+  echo "-- 2/3 分区构建 Runtime / Core / Policy"
+  for req in KILN_SIGNING_KEY KILN_TRUSTED_PUBKEY; do
+    if [ -z "${!req:-}" ] || [ ! -f "${!req}" ]; then
+      echo "!! 分区模式必须设置 ${req} 为密钥文件路径。" >&2
+      exit 2
+    fi
+  done
+  KEY_TMP="$(mktemp -d)"
+  CORE_KEY_FILE="${KILN_CORE_KEY_FILE:-}"
+  POLICY_KEY_FILE="${KILN_POLICY_KEY_FILE:-}"
+  if [ -z "$CORE_KEY_FILE" ]; then
+    if [ -z "$(printenv KILN_CORE_KEY 2>/dev/null)" ]; then
+      echo "!! 分区模式必须提供 KILN_CORE_KEY_FILE 或 KILN_CORE_KEY。" >&2
+      exit 2
+    fi
+    CORE_KEY_FILE="${KEY_TMP}/core.key"
+    printf '%s\n' "$KILN_CORE_KEY" > "$CORE_KEY_FILE"
+    chmod 600 "$CORE_KEY_FILE"
+  fi
+  if [ "$CONFIG_ENCRYPT" = on ] && [ -z "$POLICY_KEY_FILE" ]; then
+    POLICY_KEY_FILE="${KEY_TMP}/policy.key"
+    printf '%s\n' "$KILN_POLICY_KEY" > "$POLICY_KEY_FILE"
+    chmod 600 "$POLICY_KEY_FILE"
+  fi
+  DELIVERY_DIR="${KILN_DELIVERY_DIR:-${PROJECT_DIR}/delivery}"
+  DELIVERY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kiln-delivery-XXXXXX")"
+  EVIDENCE_OUT="$(mktemp)"
+  EXTRA_JSON="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"})"
+  PART_ARGS=(
+    --expected "$EXPECTED_MANIFEST"
+    --src-abs "$SRC_ABS"
+    --compile-ctx "$BUILD_CTX"
+    --profile-dir "$PROFILE_DIR"
+    --profile "$PROFILE"
+    --delivery-tmp "$DELIVERY_TMP"
+    --evidence-out "$EVIDENCE_OUT"
+    --app-name "$APP_NAME"
+    --version "$VERSION"
+    --build-id "$BUILD_ID"
+    --built-at "$BUILT_AT"
+    --builder-base "$BUILDER_BASE"
+    --runtime-base "$RUNTIME_BASE"
+    --pip-requirements "$PIP_REQUIREMENTS"
+    --pip-install-args "$PIP_INSTALL_ARGS"
+    --runtime-uid "$RUNTIME_UID"
+    --runtime-gid "$RUNTIME_GID"
+    --expose-port "$EXPOSE_PORT"
+    --health-start-period "$HEALTH_START_PERIOD"
+    --output-dir "$OUTPUT_DIR"
+    --cand-tag "$CAND_TAG"
+    --signing-key "$KILN_SIGNING_KEY"
+    --trusted-pubkey "$KILN_TRUSTED_PUBKEY"
+    --core-key-file "$CORE_KEY_FILE"
+    --extra-build-args "$EXTRA_JSON"
+  )
+  if [ -n "$POLICY_KEY_FILE" ]; then
+    PART_ARGS+=(--policy-key-file "$POLICY_KEY_FILE")
+  fi
+  if [ "$VERIFY_STRICT" = on ]; then
+    PART_ARGS+=(--strict)
+  fi
+  if ! python3 "${ENGINE_DIR}/pack_partitioned.py" "${PART_ARGS[@]}"; then
+    rm -rf "$DELIVERY_TMP" "$KEY_TMP"
+    echo "!! 分区构建失败" >&2
+    exit 1
+  fi
+  echo
+  echo "-- 3/3 验收分区交付候选"
+  VERIFY_RC=0
+  KILN_EXPECTED_MANIFEST="$EXPECTED_MANIFEST" \
+  KILN_TRUSTED_PUBKEY="$KILN_TRUSTED_PUBKEY" \
+  KILN_CORE_KEY_FILE="$CORE_KEY_FILE" \
+  KILN_POLICY_KEY_FILE="$POLICY_KEY_FILE" \
+  KILN_VERIFY_STRICT="$VERIFY_STRICT" \
+  bash "${ENGINE_DIR}/verify_partitioned.sh" "$PROJECT_DIR" "$DELIVERY_TMP" || VERIFY_RC=$?
+  if [ "$VERIFY_RC" -eq 0 ]; then
+    python3 "${ENGINE_DIR}/manifest.py" validate-delivery-dir \
+      --delivery-dir "$DELIVERY_DIR" \
+      --src-abs "$SRC_ABS" \
+      --project-root "$PROJECT_DIR"
+    # 提交到正式目录：先写临时名再替换，失败保留旧版本；绝不盲删未纳管目录。
+    COMMIT_TMP="${DELIVERY_DIR}.commit-$$"
+    rm -rf "$COMMIT_TMP"
+    mkdir -p "$COMMIT_TMP"
+    cp -a "$DELIVERY_TMP/runtime.tar" "$DELIVERY_TMP/core.kpkg" "$DELIVERY_TMP/manifest.json" "$COMMIT_TMP/"
+    if [ -f "$DELIVERY_TMP/policy.kpkg" ]; then
+      cp -a "$DELIVERY_TMP/policy.kpkg" "$COMMIT_TMP/"
+    fi
+    printf 'kiln.delivery.v1\n' > "$COMMIT_TMP/.kiln-delivery"
+    if [ -d "$DELIVERY_DIR" ] && { [ -f "$DELIVERY_DIR/manifest.json" ] || [ -f "$DELIVERY_DIR/.kiln-delivery" ]; }; then
+      OLD_DIR="${DELIVERY_DIR}.prev-$$"
+      mv "$DELIVERY_DIR" "$OLD_DIR"
+      if mv "$COMMIT_TMP" "$DELIVERY_DIR"; then
+        rm -rf "$OLD_DIR"
+      else
+        mv "$OLD_DIR" "$DELIVERY_DIR"
+        echo "!! 提交交付目录失败，已保留旧版本" >&2
+        VERIFY_RC=1
+      fi
+    elif [ -d "$DELIVERY_DIR" ]; then
+      # validate-delivery-dir 已保证此时为空目录
+      rmdir "$DELIVERY_DIR"
+      mv "$COMMIT_TMP" "$DELIVERY_DIR"
+    else
+      mkdir -p "$(dirname "$DELIVERY_DIR")"
+      mv "$COMMIT_TMP" "$DELIVERY_DIR"
+    fi
+    echo "== 完成 =="
+    echo "交付目录: $DELIVERY_DIR"
+    echo "runtime image: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_id"])' "$DELIVERY_DIR/manifest.json")"
+  else
+    echo "== 分区构建成功，但验收未通过；未覆盖正式交付目录 ${DELIVERY_DIR} ==" >&2
+  fi
+  rm -rf "$DELIVERY_TMP" "$KEY_TMP" "$EVIDENCE_OUT"
+  docker image rm -f "$CAND_TAG" >/dev/null 2>&1 || true
+  CAND_TAG=""
+  exit "$VERIFY_RC"
+fi
 
-echo "-- 2/3 docker build（两阶段：builder 编译保护 → runtime 干净底座）"
+echo "-- 2/3 docker build（候选标签 + --iidfile 固定不可变 Image ID）"
 BUILD_ARGS=(
   --build-arg BUILDER_BASE="$BUILDER_BASE"
   --build-arg RUNTIME_BASE="$RUNTIME_BASE"
-  --build-arg PROTECT_GLOBS="$(echo "$PROTECT_GLOBS" | tr '\n' ' ')"
   --build-arg PIP_REQUIREMENTS="$PIP_REQUIREMENTS"
   --build-arg PIP_INSTALL_ARGS="$PIP_INSTALL_ARGS"
   --build-arg KILN_APP="$APP_NAME"
@@ -366,41 +597,49 @@ BUILD_ARGS=(
   --build-arg KILN_BUILT_AT="$BUILT_AT"
   --build-arg KILN_UID="$RUNTIME_UID"
   --build-arg KILN_GID="$RUNTIME_GID"
+  --build-arg CONFIG_ENCRYPT="$CONFIG_ENCRYPT"
 )
-# train runtime 需要一个可写产物目录；serve 的 Dockerfile 不声明该 arg，故仅 train 传。
 if [ "$PROFILE" = train ]; then
-  BUILD_ARGS+=(--build-arg KILN_OUTPUT_DIR="$OUTPUT_DIR" --build-arg CONFIG_ENCRYPT="$CONFIG_ENCRYPT")
+  BUILD_ARGS+=(--build-arg KILN_OUTPUT_DIR="$OUTPUT_DIR")
 else
   BUILD_ARGS+=(--build-arg EXPOSE_PORT="$EXPOSE_PORT")
 fi
-# HEALTHCHECK 的选项不支持 ARG 变量，只能在构建前把值写进 Dockerfile。值在前面已经校验过格式。
+if [ "$VERIFY_STRICT" = on ]; then
+  BUILD_ARGS+=(--build-arg KILN_STRICT=1)
+fi
+
 sed "s/--start-period=[0-9a-z]*/--start-period=${HEALTH_START_PERIOD}/" "${PROFILE_DIR}/Dockerfile" > "$RENDERED_DOCKERFILE"
 
 docker build \
+  --iidfile "$IID_FILE" \
   "${BUILD_ARGS[@]}" \
   -f "$RENDERED_DOCKERFILE" \
-  -t "$IMAGE_TAG" \
+  -t "$CAND_TAG" \
   ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} \
   "$BUILD_CTX"
 
+CAND_ID="$(cat "$IID_FILE")"
+if [[ -z "$CAND_ID" ]]; then
+  echo "!! 未获取到候选镜像 ID，中止" >&2
+  exit 1
+fi
+
 echo
-echo "-- 3/3 验收：交给 profiles/${PROFILE}/verify.sh 做『源码看不见 + 能正常跑 + 可运维』的完整检查"
+echo "-- 3/3 验收固定候选 Image ID: ${CAND_ID}"
 VERIFY_RC=0
+KILN_VERIFY_IMAGE_ID="$CAND_ID" \
+KILN_VERIFY_STRICT="$VERIFY_STRICT" \
 bash "${PROFILE_DIR}/verify.sh" "$PROJECT_DIR" || VERIFY_RC=$?
 
 echo
 if [ "$VERIFY_RC" -eq 0 ]; then
+  docker tag "$CAND_ID" "$IMAGE_TAG"
+  docker image rm -f "$CAND_TAG" >/dev/null 2>&1 || true
+  CAND_TAG=""
   echo "== 完成 =="
-  echo "镜像: $IMAGE_TAG"
+  echo "镜像: $IMAGE_TAG ($CAND_ID)"
   echo "build_id: $BUILD_ID"
-  if [ "$PROFILE" = train ] && [ "$CONFIG_ENCRYPT" = on ]; then
-    echo "可以: docker run --rm -e KILN_CONFIG_KEY -v \$(pwd)/data:/workspace/data:ro -v \$(pwd)/out:${OUTPUT_DIR} ${IMAGE_TAG}"
-  elif [ "$PROFILE" = train ]; then
-    echo "可以: docker run --rm -v \$(pwd)/data:/workspace/data:ro -v \$(pwd)/out:${OUTPUT_DIR} ${IMAGE_TAG}"
-  else
-    echo "可以: docker run -d -p 8000:${EXPOSE_PORT} --name ${APP_NAME} ${IMAGE_TAG}"
-  fi
 else
-  echo "== 构建成功，但验收没过，见上面的 [FAIL] ==" >&2
+  echo "== 构建成功，但验收未通过；未覆盖正式标签 ${IMAGE_TAG} ==" >&2
 fi
 exit "$VERIFY_RC"

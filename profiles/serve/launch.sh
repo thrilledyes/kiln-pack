@@ -3,6 +3,11 @@
 # 统一启动入口。真正的起服命令写死在镜像里（build 时注入），
 # 这样 docker run 不需要带命令，运维侧只管 up/down/日志。
 set -eu
+if [ -f /app/.kiln/profile.conf ]; then
+  # shellcheck disable=SC1091
+  . /app/.kiln/profile.conf
+  export CONFIG_ENCRYPT KILN_CONFIG_ENCRYPT="${CONFIG_ENCRYPT:-off}"
+fi
 echo "[kiln] app=${KILN_APP} version=${KILN_VERSION} build_id=${KILN_BUILD_ID} built_at=${KILN_BUILT_AT}"
 
 # 校验运行必需的环境变量（敏感常量外置后，缺了就拒绝起服，避免用空值裸奔）。

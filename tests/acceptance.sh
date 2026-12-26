@@ -15,14 +15,25 @@ FAILED=0
 SCENARIO=""
 PACK_RC=0
 
+ACC_EXISTING_CONTAINERS="$(docker ps -aq --filter 'name=^kiln-acc-' 2>/dev/null || true)"
+ACC_EXISTING_IMAGES="$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^kiln-acc-' || true)"
+
 cleanup() {
-  local images
-  docker ps -aq --filter 'name=^kiln-acc-' | xargs docker rm -fv >/dev/null 2>&1
-  images="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^kiln-acc-')"
+  local images id
+  for id in $(docker ps -aq --filter 'name=^kiln-acc-' 2>/dev/null); do
+    if ! printf '%s\n' "$ACC_EXISTING_CONTAINERS" | grep -qx "$id"; then
+      docker rm -fv "$id" >/dev/null 2>&1 || true
+    fi
+  done
+  images="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^kiln-acc-' || true)"
   if [[ -n "$images" ]]; then
-    printf '%s\n' "$images" | xargs docker rmi -f >/dev/null 2>&1
+    while IFS= read -r img; do
+      [ -z "$img" ] && continue
+      if ! printf '%s\n' "$ACC_EXISTING_IMAGES" | grep -qx "$img"; then
+        docker rmi -f "$img" >/dev/null 2>&1 || true
+      fi
+    done <<< "$images"
   fi
-  docker rmi kiln-config-tool:local >/dev/null 2>&1
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -252,6 +263,8 @@ scenario_marker_leak() {
 }
 
 scenario_export_fails() {
+  # 验收改为扫描 docker save 归档的全部层，不再依赖 docker export 最终文件系统。
+  # 因此模拟故障从 export 失败改为 save 失败；save 失败必须 ERROR，且不能写成“无标记”。
   local shim real
   new_service export-fail
   printf 'SECRET_MARKER="ACC_MARKER_NOT_IN_IMAGE_91bd"\n' >> "${WORK}/export-fail/pack.conf"
@@ -262,13 +275,13 @@ scenario_export_fails() {
   mkdir -p "$shim"
   cat > "${shim}/docker" <<EOF
 #!/bin/sh
-if [ "\$1" = export ]; then exit 1; fi
+if [ "\$1" = save ]; then exit 1; fi
 exec "${real}" "\$@"
 EOF
   chmod +x "${shim}/docker"
   PATH="${shim}:${PATH}" verify export-fail serve
   check_rc 1
-  check_log 'docker export 失败'
+  check_log 'docker save 失败'
   check_nolog '文本文件无标记'
 }
 
@@ -503,7 +516,7 @@ EOF
   new_project cfg-serve demo-fastapi
   printf 'CONFIG_ENCRYPT="on"\nCONFIG_GLOBS="x"\n' >> "${WORK}/cfg-serve/pack.conf"
   pack cfg-serve
-  expect_rejected "serve 不支持加密" '只支持 PROFILE=train'
+  expect_rejected "serve 加密缺少匹配文件" '没有匹配到'
 }
 
 scenario_config_bad_key() {

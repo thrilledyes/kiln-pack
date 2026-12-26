@@ -83,6 +83,21 @@ class RoundTrip(Base):
         self.env(None)
         self.assertEqual(kiln_config.load(REL, self.src), PLAIN)
 
+    def test_encrypt_on_refuses_plaintext_fallback(self):
+        self.env(None)
+        with mock.patch.dict(os.environ, {"KILN_CONFIG_ENCRYPT": "on"}):
+            with self.assertRaises(kiln_config.KilnConfigError) as cm:
+                kiln_config.load(REL, self.src)
+        self.assertIn("拒绝读取公开明文", str(cm.exception))
+
+    def test_policy_dir_is_preferred(self):
+        policy = os.path.join(os.path.dirname(self.src), "policy")
+        os.makedirs(os.path.join(policy, "configs"))
+        with open(os.path.join(policy, REL), "wb") as f:
+            f.write(PLAIN)
+        with mock.patch.dict(os.environ, {"KILN_POLICY_DIR": policy, "KILN_REQUIRE_POLICY": "1"}):
+            self.assertEqual(kiln_config.load(REL, self.src), PLAIN)
+
 
 class Rejects(Base):
     def test_wrong_key(self):

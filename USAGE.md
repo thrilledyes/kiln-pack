@@ -191,7 +191,7 @@ docker run --rm \
   -v $(pwd)/out:/workspace/output \
   my-train:1.0.0
 ```
-> 挂产物卷时确保宿主目录可被容器内用户（uid 10001）写入（如先 `chmod 777`，或用具名卷）。
+> 挂产物卷时请将宿主目录属主/属组匹配容器运行用户（`RUNTIME_UID:RUNTIME_GID`），或使用 Docker 具名卷 / `--user <uid>:<gid>`；不要使用 `chmod 777`。
 > `-e KILN_CONFIG_KEY` 只写名字，值取自当前 shell，不会留在命令历史里；没开配置加密就去掉这一行。
 
 ---
@@ -312,3 +312,75 @@ PIP_INSTALL_ARGS="--require-hashes --only-binary :all:"
 - **配置加密防的是镜像外泄**：没有密钥读不到配置，但拿到密钥的人、能进运行中容器的人都能拿到明文（环境变量、`docker inspect`、进程内存）。文件名和大小不加密，数据集不在范围内。详见 README「边界」。
 - **`torch.compile` 冲突**：编成 `.so` 的模块 dynamo 无法追踪，会退回 eager；热点逻辑「保护」与「被 compile 优化」需二选一。
 - 这是**抬高抄袭门槛**，不是绝对加密。要「逻辑绝对不可得」，只能把算法留在自己服务器、对外只给 API。
+
+## 三、v4 分区交付（仅使用测试材料）
+
+打包机需要 Docker，以及带 `cryptography` 的 Python 3。分区模式默认严格验收。
+
+```bash
+# 1. 生成独立离线测试密钥（权限 0600，私钥只留构建侧，公钥固定在运行侧）
+python3 engine/kiln_cli.py keygen --out-dir /tmp/kiln-test-keys
+export KILN_CORE_KEY_FILE=/tmp/kiln-test-keys/core.key
+export KILN_POLICY_KEY_FILE=/tmp/kiln-test-keys/policy.key
+export KILN_SIGNING_KEY=/tmp/kiln-test-keys/manifest_signing_private.pem
+export KILN_TRUSTED_PUBKEY=/tmp/kiln-test-keys/manifest_trusted_public.pem
+
+# 2. 一条命令完成分区构建和验收，产物写到项目下的 delivery/
+bash engine/pack.sh tests/demo-serve-partitioned
+
+# 3. 一条命令离线加载并启动。没有 /dev/shm 的开发机加 --allow-disk
+python3 engine/kiln_cli.py start tests/demo-serve-partitioned/delivery \
+  --trusted-pubkey "$KILN_TRUSTED_PUBKEY" \
+  --core-key-file "$KILN_CORE_KEY_FILE" \
+  --policy-key-file "$KILN_POLICY_KEY_FILE" \
+  --port 127.0.0.1:18000:8000 \
+  --name kiln-demo-serve \
+  --instance-id demo-serve \
+  --allow-disk \
+  --detach
+
+# 真实请求
+curl -fsS http://127.0.0.1:18000/healthz
+curl -fsS -X POST http://127.0.0.1:18000/infer -H 'content-type: application/json' -d '{"prompt":"hello"}'
+
+# 停止并清理本次装配目录
+python3 engine/kiln_cli.py stop --name kiln-demo-serve
+```
+
+训练分区 demo：`bash engine/pack.sh tests/demo-train-partitioned`，启动时用 `-v` 挂上产物目录，并注入 `KILN_SECRET_MARKER`。
+
+原来的分步 CLI 仍可用于只读校验、只更新 Policy 和按实例清理：
+
+```bash
+# 查看确定性兼容标识（不含时间戳或随机 build_id）
+python3 engine/kiln_cli.py compat-id --arch x86_64 --python-version 3.11 --framework generic
+
+# 只读校验分区交付目录（签名 + 摘要 + 兼容性）
+python3 engine/kiln_cli.py verify /path/to/delivery \
+  --trusted-pubkey /tmp/kiln-test-keys/manifest_trusted_public.pem
+
+# 一次性预启动装配（校验 tmpfs / noexec / 空间后解密装配）
+python3 engine/kiln_cli.py assemble /path/to/delivery \
+  --trusted-pubkey /tmp/kiln-test-keys/manifest_trusted_public.pem \
+  --core-key-file /tmp/kiln-test-keys/core.key \
+  --policy-key-file /tmp/kiln-test-keys/policy.key \
+  --base-dir /dev/shm \
+  --instance-id demo-01
+
+# 确定性清理指定实例（不影响其他实例）
+python3 engine/kiln_cli.py cleanup --base-dir /dev/shm --instance-id demo-01
+
+# 仅更新 Policy（复用完全相同的 runtime.tar、core.kpkg 与 compat_id）
+python3 engine/kiln_cli.py update-policy \
+  --existing-dir /path/to/delivery-v1 \
+  --out-dir /path/to/delivery-v2 \
+  --policy-file configs/ascend910c.yaml=/path/to/new_ascend910c.yaml \
+  --policy-key-file /tmp/kiln-test-keys/policy.key \
+  --signing-privkey /tmp/kiln-test-keys/manifest_signing_private.pem \
+  --trusted-pubkey /tmp/kiln-test-keys/manifest_trusted_public.pem \
+  --version 1.0.1
+
+# 热路径零保护调用 AST 审计与基准状态
+python3 tests/bench_hotpath.py audit --file tests/demo-serve-partitioned/main.py --func handle_request
+python3 tests/bench_hotpath.py bench-status
+```
