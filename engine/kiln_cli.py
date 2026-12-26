@@ -103,6 +103,21 @@ def _cmd_verify(args):
     return 0
 
 
+def _parse_policy_file_spec(spec):
+    """解析 update-policy 的 --policy-file 参数，禁止隐式 basename 丢弃子目录路径。"""
+    if "=" in spec:
+        rel, src = spec.split("=", 1)
+        rel = rel.strip().replace("\\", "/").lstrip("./")
+        if not rel:
+            raise PartitionError(f"--policy-file 目标相对路径为空: {spec!r}")
+        return rel, src
+    if os.path.sep in spec or "/" in spec or "\\" in spec:
+        raise PartitionError(
+            f"--policy-file 含目录路径时必须显式指定 rel=abs_path（防止 configs/x.yaml 被截断为 x.yaml）: {spec!r}"
+        )
+    return os.path.basename(spec), spec
+
+
 def _cmd_update_policy(args):
     pub_pem = Path(args.trusted_pubkey).read_bytes()
     priv_pem = Path(args.signing_privkey).read_bytes()
@@ -111,14 +126,7 @@ def _cmd_update_policy(args):
         env_name="KILN_POLICY_KEY",
         label="policy_key",
     )
-    entries = []
-    for spec in args.policy_file:
-        if "=" in spec:
-            rel, src = spec.split("=", 1)
-        else:
-            rel = os.path.basename(spec)
-            src = spec
-        entries.append((rel, src))
+    entries = [_parse_policy_file_spec(spec) for spec in args.policy_file]
     new_manifest = update_policy_only(
         existing_delivery_dir=args.existing_dir,
         out_delivery_dir=args.out_dir,
@@ -423,9 +431,25 @@ def _cmd_start(args):
         Path(meta_path).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"status": "started", **meta}, ensure_ascii=False, indent=2))
         return 0
-    proc = subprocess.run(run_cmd, check=False)
-    cleanup_instance(base_dir, instance_id)
-    return proc.returncode
+
+    import signal as _signal
+    child = subprocess.Popen(run_cmd)
+    def _forward(signum, _frame):
+        if child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except OSError:
+                pass
+    old_int = _signal.signal(_signal.SIGINT, _forward)
+    old_term = _signal.signal(_signal.SIGTERM, _forward)
+    try:
+        return child.wait()
+    finally:
+        _signal.signal(_signal.SIGINT, old_int)
+        _signal.signal(_signal.SIGTERM, old_term)
+        if child.poll() is None:
+            subprocess.run(["docker", "stop", "-t", "10", cname], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cleanup_instance(base_dir, instance_id)
 
 
 def _inspect_container_ownership(name):
@@ -524,6 +548,44 @@ def _cmd_stop(args):
     return 0
 
 
+def _cmd_gc(args):
+    """回收已退出或不存在容器对应的 /dev/shm 装配目录。"""
+    base_dir = os.path.abspath(args.base_dir)
+    if not os.path.isdir(base_dir):
+        raise PartitionError(f"装配基础目录不存在: {base_dir}")
+    removed = []
+    skipped = []
+    for entry in sorted(os.scandir(base_dir), key=lambda e: e.name):
+        if not entry.is_dir(follow_symlinks=False) or not entry.name.startswith("kiln-inst-"):
+            continue
+        inst_id = entry.name[len("kiln-inst-"):]
+        meta_path = os.path.join(entry.path, "start-meta.json")
+        if not os.path.isfile(meta_path):
+            skipped.append({"instance_id": inst_id, "reason": "no start-meta.json"})
+            continue
+        try:
+            meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            skipped.append({"instance_id": inst_id, "reason": f"bad meta: {exc}"})
+            continue
+        target = meta.get("container_id") or meta.get("container")
+        if not target:
+            skipped.append({"instance_id": inst_id, "reason": "missing container id/name"})
+            continue
+        insp = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", target],
+            check=False, capture_output=True, text=True,
+        )
+        is_running = (insp.returncode == 0 and (insp.stdout or "").strip() == "true")
+        if is_running:
+            skipped.append({"instance_id": inst_id, "reason": "still running"})
+            continue
+        if cleanup_instance(base_dir, inst_id):
+            removed.append(inst_id)
+    print(json.dumps({"removed": removed, "skipped": skipped}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_compat_id(args):
     print(compute_compat_id(
         arch=args.arch,
@@ -552,7 +614,7 @@ def main(argv=None):
     p_up = sub.add_parser("update-policy", help="仅更新 Policy，复用 Runtime/Core")
     p_up.add_argument("--existing-dir", required=True)
     p_up.add_argument("--out-dir", required=True)
-    p_up.add_argument("--policy-file", action="append", required=True, help="rel=abs_path 或 abs_path")
+    p_up.add_argument("--policy-file", action="append", required=True, help="rel=abs_path 或根级文件名")
     p_up.add_argument("--policy-key-file", default=None)
     p_up.add_argument("--signing-privkey", required=True)
     p_up.add_argument("--trusted-pubkey", required=True)
@@ -578,6 +640,10 @@ def main(argv=None):
     p_c.add_argument("--base-dir", required=True)
     p_c.add_argument("--instance-id", required=True)
     p_c.set_defaults(func=_cmd_cleanup)
+
+    p_gc = sub.add_parser("gc", help="回收已退出或不存在容器对应的装配目录")
+    p_gc.add_argument("--base-dir", required=True)
+    p_gc.set_defaults(func=_cmd_gc)
 
     p_start = sub.add_parser("start", help="离线加载、装配并启动分区交付")
     p_start.add_argument("delivery_dir")

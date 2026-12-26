@@ -191,7 +191,17 @@ def build_partitioned(args):
 
     runtime_tag = args.cand_tag
     runtime_iid = os.path.join(delivery_tmp, "runtime.iid")
-    runtime_df = os.path.join(profile_dir, "Dockerfile.runtime")
+    runtime_df_src = Path(profile_dir, "Dockerfile.runtime")
+    runtime_df = runtime_df_src
+    if args.profile == "serve" and args.health_start_period:
+        import re as _re
+        rendered = _re.sub(
+            r"--start-period=[0-9a-zA-Z]+",
+            f"--start-period={args.health_start_period}",
+            runtime_df_src.read_text(encoding="utf-8"),
+        )
+        runtime_df = Path(delivery_tmp, "Dockerfile.runtime.rendered")
+        runtime_df.write_text(rendered, encoding="utf-8")
     runtime_cmd = [
         "docker", "build",
         "--iidfile", runtime_iid,
@@ -209,7 +219,7 @@ def build_partitioned(args):
         runtime_cmd.extend(["--build-arg", f"KILN_OUTPUT_DIR={args.output_dir}"])
     else:
         runtime_cmd.extend(["--build-arg", f"EXPOSE_PORT={args.expose_port}"])
-    runtime_cmd.extend(["-f", runtime_df, "-t", runtime_tag, *extra, runtime_ctx])
+    runtime_cmd.extend(["-f", str(runtime_df), "-t", runtime_tag, *extra, runtime_ctx])
     run(runtime_cmd)
     runtime_id = Path(runtime_iid).read_text(encoding="utf-8").strip()
 
@@ -268,6 +278,8 @@ def build_partitioned(args):
             "python": actual.get("python_version"),
             "soabi": actual.get("soabi"),
             "extension_suffixes": actual.get("extension_suffixes"),
+            "runtime_uid": int(args.runtime_uid),
+            "runtime_gid": int(args.runtime_gid),
         },
         image_id=runtime_id,
         runtime_info=runtime_info,
@@ -317,6 +329,7 @@ def main(argv=None):
     p.add_argument("--runtime-uid", default="10001")
     p.add_argument("--runtime-gid", default="10001")
     p.add_argument("--expose-port", default="8000")
+    p.add_argument("--health-start-period", default="20s")
     p.add_argument("--output-dir", default="/workspace/output")
     p.add_argument("--cand-tag", required=True)
     p.add_argument("--signing-key", required=True)

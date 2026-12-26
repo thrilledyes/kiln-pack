@@ -286,14 +286,21 @@ if [[ -n "$CONFIG_MATERIALIZE" ]]; then
 fi
 echo
 
+if [[ "$PROFILE" == serve && -n "$CONFIG_MATERIALIZE" ]]; then
+  echo "!! PROFILE=serve 暂不支持 CONFIG_MATERIALIZE（启动脚本未实现物化），请移除该配置或改用内存读取 kiln_config。" >&2
+  exit 2
+fi
+
 BUILD_CTX="$(mktemp -d)"
 RENDERED_DOCKERFILE="$(mktemp)"
 
-echo "-- 1/3 复制构建上下文（由 manifest.py expected 清单驱动，排除敏感/越界/明文配置）"
+echo "-- 1/3 复制构建上下文（由 manifest.py expected 清单驱动，排除敏感/越界/明文配置/EXCLUDE_GLOBS）"
 # 保留打包机上的私有 expected 清单副本（含完整源快照与 SHA-256），不进入客户侧交付物。
 KEEP_ARGS=()
 CONFIG_EXCLUDES=()
 CONFIG_FILES=()
+EXCLUDED_ARGS=()
+PROTECTED_SO_EXCLUDES=()
 while IFS= read -r rel; do
   [ -n "$rel" ] && KEEP_ARGS+=("--include=/${rel}")
 done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["pack_keep"]))' "$EXPECTED_MANIFEST")
@@ -304,20 +311,49 @@ while IFS= read -r rel; do
   CONFIG_EXCLUDES+=("--exclude=/${rel}")
 done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["policy"]))' "$EXPECTED_MANIFEST")
 
+while IFS= read -r rel; do
+  [ -n "$rel" ] && EXCLUDED_ARGS+=("--exclude=/${rel}")
+done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("excluded_explicit", [])))' "$EXPECTED_MANIFEST")
+
+while IFS= read -r rel; do
+  [ -n "$rel" ] || continue
+  base="${rel%.py}"
+  PROTECTED_SO_EXCLUDES+=("--exclude=/${base}.so" "--exclude=/${base}.*.so")
+done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("protected", [])))' "$EXPECTED_MANIFEST")
+
+# 单镜像模式提示未被 PROTECT_GLOBS 命中的 .py 文件（避免新增模块静默明文发出）
+if [ "$DELIVERY_MODE" = monolithic ]; then
+  UNPROT_PY="$(python3 - "$EXPECTED_MANIFEST" <<'PYEOF'
+import json, sys
+exp = json.load(open(sys.argv[1], encoding="utf-8"))
+pub = exp.get("public", [])
+unprot = [p for p in pub if p.endswith(".py") and p.rsplit("/", 1)[-1] not in ("__init__.py", "__main__.py")]
+print("\n".join(unprot[:20]))
+PYEOF
+)"
+  if [ -n "$UNPROT_PY" ]; then
+    echo "  [WARN] 单镜像模式以下 .py 未匹配 PROTECT_GLOBS，将以明文进入镜像:" >&2
+    printf '%s\n' "$UNPROT_PY" | sed 's/^/    /' >&2
+  fi
+fi
+
 rsync -a \
   ${KEEP_ARGS[@]+"${KEEP_ARGS[@]}"} \
   "${KILN_SENSITIVE_RSYNC_ARGS[@]}" \
-  --exclude='.git' \
-  --exclude='.git/***' \
-  --exclude='delivery' \
-  --exclude='delivery/***' \
-  --exclude='evidence/***' \
-  --exclude='experiments/***' \
+  --exclude='/.git' \
+  --exclude='/.git/***' \
+  --exclude='/delivery' \
+  --exclude='/delivery/***' \
+  --exclude='/evidence' \
+  --exclude='/evidence/***' \
+  --exclude='/experiments' \
+  --exclude='/experiments/***' \
   --exclude='__pycache__/***' \
   --exclude='*.pyc' \
-  --exclude='*.so' \
-  --exclude='*.pyd' \
-  --exclude='pack.conf' \
+  --exclude='*.pyo' \
+  --exclude='/pack.conf' \
+  ${EXCLUDED_ARGS[@]+"${EXCLUDED_ARGS[@]}"} \
+  ${PROTECTED_SO_EXCLUDES[@]+"${PROTECTED_SO_EXCLUDES[@]}"} \
   ${CONFIG_EXCLUDES[@]+"${CONFIG_EXCLUDES[@]}"} \
   "${SRC_ABS}/" "${BUILD_CTX}/"
 
@@ -477,6 +513,7 @@ if [ "$DELIVERY_MODE" = partitioned ]; then
     --runtime-uid "$RUNTIME_UID"
     --runtime-gid "$RUNTIME_GID"
     --expose-port "$EXPOSE_PORT"
+    --health-start-period "$HEALTH_START_PERIOD"
     --output-dir "$OUTPUT_DIR"
     --cand-tag "$CAND_TAG"
     --signing-key "$KILN_SIGNING_KEY"

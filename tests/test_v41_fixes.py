@@ -177,5 +177,88 @@ class TestV41HotpathAudit(unittest.TestCase):
             self.assertGreaterEqual(res["added_protection_ops"], 1)
 
 
+class TestV41ReviewFixes(unittest.TestCase):
+    def test_log_contains_check(self):
+        self.assertEqual(vl.check_log_contains("hello", "").status, "SKIP")
+        self.assertEqual(vl.check_log_contains("world_size=2 ready", "world_size=2").status, "PASS")
+        self.assertEqual(vl.check_log_contains("single process only", "world_size=2").status, "FAIL")
+
+    def test_listing_rules_catch_git_and_sensitive_files(self):
+        listing = [
+            "/app/app.py",
+            "/app/core.cpython-311-x86_64-linux-gnu.so",
+            "/app/.git/config",
+            "/app/.env",
+            "/app/id_rsa",
+        ]
+        res = vl._check_listing_rules(listing, ["core.py"], [], "", is_runtime_only=False)
+        by_name = {r.name: r for r in res}
+        self.assertEqual(by_name["no_git_dir"].status, "FAIL")
+        self.assertEqual(by_name["no_sensitive_files"].status, "FAIL")
+        self.assertIn(".env", by_name["no_sensitive_files"].reason)
+
+        # PACK_KEEP 允许保留指定文件
+        res_keep = vl._check_listing_rules(
+            ["/app/app.py", "/app/core.cpython-311-x86_64-linux-gnu.so", "/app/.env"],
+            ["core.py"], [], ".env", is_runtime_only=False,
+        )
+        by_name_keep = {r.name: r for r in res_keep}
+        self.assertEqual(by_name_keep["no_git_dir"].status, "PASS")
+        self.assertEqual(by_name_keep["no_sensitive_files"].status, "PASS")
+
+    def test_origin_metadata_checks_docker_history(self):
+        from unittest import mock
+
+        class _Proc:
+            def __init__(self, rc, out=""):
+                self.returncode = rc
+                self.stdout = out
+                self.stderr = ""
+
+        def _fake_run(cmd, **_kw):
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                return _Proc(0, "clean inspect output")
+            if cmd[:2] == ["docker", "history"]:
+                return _Proc(0, "ADD /home/alice/secret-repo /app")
+            return _Proc(1, "")
+
+        with mock.patch.object(vl, "_run", side_effect=_fake_run):
+            hit = vl._check_origin_metadata("sha256:abc", "alice/secret-repo")
+            self.assertEqual(hit.status, "FAIL")
+            miss = vl._check_origin_metadata("sha256:abc", "unrelated-marker")
+            self.assertEqual(miss.status, "PASS")
+
+    def test_assemble_permission_strategy(self):
+        from unittest import mock
+        import assemble as asm
+
+        with mock.patch("os.geteuid", return_value=10001):
+            self.assertEqual(asm._resolve_permission_strategy(10001, 10001), "match")
+        with mock.patch("os.geteuid", return_value=0):
+            self.assertEqual(asm._resolve_permission_strategy(10001, 10001), "chown_all")
+        with mock.patch("os.geteuid", return_value=1000), \
+             mock.patch("os.getegid", return_value=1000), \
+             mock.patch("os.getgroups", return_value=[10001]):
+            self.assertEqual(asm._resolve_permission_strategy(10001, 10001), "group_read")
+        with mock.patch("os.geteuid", return_value=1000), \
+             mock.patch("os.getegid", return_value=1000), \
+             mock.patch("os.getgroups", return_value=[1000]):
+            with self.assertRaises(asm.PartitionError):
+                asm._resolve_permission_strategy(10001, 10001)
+
+    def test_update_policy_rejects_bare_subdir_path(self):
+        import kiln_cli as kc
+
+        self.assertEqual(kc._parse_policy_file_spec("cfg.yaml"), ("cfg.yaml", "cfg.yaml"))
+        self.assertEqual(
+            kc._parse_policy_file_spec("configs/x.yaml=/tmp/x.yaml"),
+            ("configs/x.yaml", "/tmp/x.yaml"),
+        )
+        with self.assertRaises(kc.PartitionError):
+            kc._parse_policy_file_spec("configs/x.yaml")
+        with self.assertRaises(kc.PartitionError):
+            kc._parse_policy_file_spec("/tmp/configs/x.yaml")
+
+
 if __name__ == "__main__":
     unittest.main()

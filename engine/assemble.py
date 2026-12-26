@@ -76,11 +76,56 @@ def check_mount_suitability(
     return True
 
 
-def _write_file_atomic(dest_path, data, mode):
-    os.makedirs(os.path.dirname(dest_path), mode=0o700, exist_ok=True)
+def _write_file_atomic(dest_path, data, mode, dir_mode=0o700):
+    os.makedirs(os.path.dirname(dest_path), mode=dir_mode, exist_ok=True)
     fd = os.open(dest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     with os.fdopen(fd, "wb") as f:
         f.write(data)
+
+
+def _apply_runtime_ownership(inst_dir, runtime_uid, runtime_gid, use_group_read=False):
+    """确保容器 RUNTIME_UID/RUNTIME_GID 对装配目录具备最小必要读/执行权限。"""
+    euid = os.geteuid()
+    if euid == 0:
+        for dirpath, dirnames, filenames in os.walk(inst_dir):
+            os.chown(dirpath, runtime_uid, runtime_gid)
+            for fn in filenames:
+                p = os.path.join(dirpath, fn)
+                if not os.path.islink(p):
+                    os.chown(p, runtime_uid, runtime_gid)
+        return
+    if use_group_read:
+        for dirpath, dirnames, filenames in os.walk(inst_dir):
+            os.chown(dirpath, -1, runtime_gid)
+            st = os.lstat(dirpath)
+            os.chmod(dirpath, (st.st_mode & 0o777) | 0o050)
+            for fn in filenames:
+                p = os.path.join(dirpath, fn)
+                if not os.path.islink(p):
+                    os.chown(p, -1, runtime_gid)
+                    fst = os.lstat(p)
+                    os.chmod(p, (fst.st_mode & 0o777) | 0o040)
+
+
+def _resolve_permission_strategy(runtime_uid, runtime_gid):
+    """返回 ('match'|'chown_all'|'group_read') 或在 Linux 上无权限时明确报错。"""
+    if runtime_uid is None:
+        return "match"
+    runtime_uid = int(runtime_uid)
+    runtime_gid = int(runtime_gid if runtime_gid is not None else runtime_uid)
+    euid = os.geteuid()
+    if euid == runtime_uid:
+        return "match"
+    if euid == 0:
+        return "chown_all"
+    user_groups = set(os.getgroups()) | {os.getegid()}
+    if runtime_gid in user_groups:
+        return "group_read"
+    raise PartitionError(
+        f"当前宿主 UID={euid} 与容器目标 RUNTIME_UID={runtime_uid} 不匹配，且不在目标 GID={runtime_gid} 组内，"
+        "无法为装配目录设置最小读取权限（避免容器在 Linux 上 EACCES 启动失败）。"
+        f" 请使用 UID={runtime_uid} 或 root 运行 start，或将宿主用户加入 GID={runtime_gid}。"
+    )
 
 
 def validate_instance_id(instance_id):
@@ -102,6 +147,8 @@ def assemble_bundle(
     memory_only=True,
     require_exec=True,
     mounts_file="/proc/mounts",
+    runtime_uid=None,
+    runtime_gid=None,
 ):
     """一次性校验、解密并装配完整应用树到实例专属目录。
 
@@ -117,6 +164,14 @@ def assemble_bundle(
         expected_compat_id=expected_compat_id,
         expected_image_id=expected_image_id,
     )
+
+    plat = manifest.get("platform") or {}
+    if runtime_uid is None and plat.get("runtime_uid") is not None:
+        runtime_uid = int(plat["runtime_uid"])
+    if runtime_gid is None and plat.get("runtime_gid") is not None:
+        runtime_gid = int(plat["runtime_gid"])
+    perm_strategy = _resolve_permission_strategy(runtime_uid, runtime_gid)
+    dir_mode = 0o750 if perm_strategy == "group_read" else 0o700
 
     core_info = manifest["partitions"]["core"]
     has_policy = bool(manifest.get("has_policy", False))
@@ -135,7 +190,7 @@ def assemble_bundle(
     if os.path.exists(inst_dir):
         raise PartitionError(f"实例目录已存在，拒绝覆盖: {inst_dir}")
 
-    os.makedirs(inst_dir, mode=0o700)
+    os.makedirs(inst_dir, mode=dir_mode)
     try:
         # 1. 解密 Core 产物（验证角色、密钥、app_name、compat_id 与摘要；Core 不绑定 version）
         core_files = unpack_kpkg_bytes(
@@ -167,8 +222,8 @@ def assemble_bundle(
 
         app_dir = os.path.join(inst_dir, "app")
         policy_dir = os.path.join(inst_dir, "policy")
-        os.makedirs(app_dir, mode=0o700)
-        os.makedirs(policy_dir, mode=0o700)
+        os.makedirs(app_dir, mode=dir_mode)
+        os.makedirs(policy_dir, mode=dir_mode)
 
         # 3. 保留公开入口与 __init__.py（绝不让 Core 或 Policy 覆盖已有公开文件）
         if public_src_dir:
@@ -182,21 +237,30 @@ def assemble_bundle(
                     rel = os.path.relpath(src_file, pub_root)
                     dest = os.path.join(app_dir, rel)
                     with open(src_file, "rb") as f:
-                        _write_file_atomic(dest, f.read(), 0o444)
+                        _write_file_atomic(dest, f.read(), 0o444, dir_mode=dir_mode)
 
         # 4. 写入 Core .so（保留原相对路径与 ABI 后缀）
         for rel, data in sorted(core_files.items()):
             dest = os.path.join(app_dir, rel)
             if os.path.exists(dest):
                 raise PartitionError(f"Core 产物与公开文件发生路径冲突: {rel}")
-            _write_file_atomic(dest, data, 0o555 if rel.endswith(".so") else 0o444)
+            _write_file_atomic(dest, data, 0o555 if rel.endswith(".so") else 0o444, dir_mode=dir_mode)
 
-        # 5. 写入 Policy 配置（0600 最小权限）
+        # 5. 写入 Policy 配置（默认 0600，仅共享组模式放宽为 0640 最小权限）
+        policy_mode = 0o640 if perm_strategy == "group_read" else 0o600
         for rel, data in sorted(policy_files.items()):
             dest = os.path.join(policy_dir, rel)
             if os.path.exists(dest):
                 raise PartitionError(f"Policy 文件发生路径冲突: {rel}")
-            _write_file_atomic(dest, data, 0o600)
+            _write_file_atomic(dest, data, policy_mode, dir_mode=dir_mode)
+
+        if perm_strategy in ("chown_all", "group_read") and runtime_uid is not None:
+            _apply_runtime_ownership(
+                inst_dir,
+                int(runtime_uid),
+                int(runtime_gid if runtime_gid is not None else runtime_uid),
+                use_group_read=(perm_strategy == "group_read"),
+            )
 
         return {
             "instance_id": instance_id,
@@ -208,6 +272,7 @@ def assemble_bundle(
             "compat_id": manifest["compat_id"],
             "app_name": manifest["app_name"],
             "version": manifest["version"],
+            "perm_strategy": perm_strategy,
         }
     except BaseException:
         shutil.rmtree(inst_dir, ignore_errors=True)
