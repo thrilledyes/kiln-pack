@@ -7,12 +7,17 @@
   verify         只读校验相邻交付物（manifest.json 签名、摘要、兼容性、分区完整性）
   update-policy  仅更新 Policy，复用完全相同的 runtime.tar / core.kpkg / compat_id
   assemble       一次性离线预启动装配（验签 → tmpfs 检查 → 解密装配 → 输出挂载路径）
+  start          离线加载 Runtime、装配并启动业务容器（密钥不进入推理进程）
+  stop           停止实例并按 instance_id 清理装配目录
   cleanup        按唯一 instance_id 确定性清理装配目录
 """
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -151,6 +156,189 @@ def _cmd_cleanup(args):
     return 0
 
 
+def _docker(cmd, check=True):
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise PartitionError(
+            f"docker 命令失败 ({proc.returncode}): {' '.join(cmd)}\n{(proc.stderr or proc.stdout).strip()}"
+        )
+    return proc
+
+
+def _load_runtime_image(delivery_dir, expected_image_id):
+    tar_path = os.path.join(delivery_dir, "runtime.tar")
+    loaded = _docker(["docker", "load", "-i", tar_path])
+    image_id = expected_image_id
+    inspect = _docker(["docker", "image", "inspect", "--format", "{{.Id}}", image_id], check=False)
+    if inspect.returncode != 0:
+        # docker load 可能只给出 tag；再按清单中的 image_id 解析一次
+        raise PartitionError(
+            f"已加载 runtime.tar，但找不到清单中的镜像 ID {expected_image_id}。"
+            f" load 输出: {(loaded.stdout or loaded.stderr).strip()}"
+        )
+    got = inspect.stdout.strip()
+    if got != expected_image_id and not got.endswith(expected_image_id.replace("sha256:", "")):
+        # Docker 有时返回带 sha256: 前缀的完整 ID
+        if expected_image_id not in got and got not in expected_image_id:
+            raise PartitionError(f"已加载镜像 ID 与清单不符: {got} vs {expected_image_id}")
+    return got or expected_image_id
+
+
+def _extract_public_app(image_id, dest):
+    os.makedirs(dest, exist_ok=True)
+    proc = subprocess.run(
+        ["docker", "run", "--rm", "--user", "0", "--network", "none", "--entrypoint", "tar", image_id, "-C", "/app", "-cf", "-", "."],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        raise PartitionError(f"导出 Runtime 公开文件失败: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    extract = subprocess.run(["tar", "-xf", "-", "-C", dest], input=proc.stdout, check=False, capture_output=True)
+    if extract.returncode != 0:
+        raise PartitionError(f"解开 Runtime 公开文件失败: {extract.stderr.decode('utf-8', 'replace').strip()}")
+
+
+def _cmd_start(args):
+    delivery_dir = os.path.abspath(args.delivery_dir)
+    pub_pem = Path(args.trusted_pubkey).read_bytes()
+    manifest = verify_delivery_bundle(
+        delivery_dir,
+        pub_pem,
+        expected_compat_id=args.compat_id,
+        expected_image_id=args.image_id,
+    )
+    image_id = _load_runtime_image(delivery_dir, manifest["image_id"])
+    core_key = load_key_from_source(
+        key_file=args.core_key_file, env_name="KILN_CORE_KEY", label="core_key"
+    )
+    policy_key = None
+    if manifest.get("has_policy"):
+        policy_key = load_key_from_source(
+            key_file=args.policy_key_file, env_name="KILN_POLICY_KEY", label="policy_key"
+        )
+
+    instance_id = args.instance_id or f"run-{os.getpid()}"
+    memory_only = not args.allow_disk
+    if args.base_dir:
+        base_dir = args.base_dir
+    elif os.path.isdir("/dev/shm"):
+        base_dir = "/dev/shm"
+    elif args.allow_disk:
+        base_dir = tempfile.gettempdir()
+        print("[kiln] 未找到 /dev/shm，已按 --allow-disk 把装配目录放到普通临时盘。", file=sys.stderr)
+    else:
+        raise PartitionError(
+            "当前环境没有 /dev/shm，拒绝静默把装配结果写到普通磁盘。"
+            " 开发机请显式传入 --allow-disk，生产环境请提供可执行 tmpfs。"
+        )
+
+    public_tmp = tempfile.mkdtemp(prefix="kiln-public-")
+    try:
+        _extract_public_app(image_id, public_tmp)
+        assembled = assemble_bundle(
+            delivery_dir=delivery_dir,
+            trusted_public_key_pem=pub_pem,
+            core_key=core_key,
+            policy_key=policy_key,
+            base_dir=base_dir,
+            instance_id=instance_id,
+            public_src_dir=public_tmp,
+            expected_compat_id=manifest["compat_id"],
+            expected_image_id=manifest["image_id"],
+            memory_only=memory_only,
+            require_exec=True,
+        )
+    finally:
+        shutil.rmtree(public_tmp, ignore_errors=True)
+
+    cname = args.name or f"kiln-{manifest['app_name']}-{instance_id}"
+    run_cmd = ["docker", "run", "--name", cname]
+    if args.detach:
+        run_cmd.append("-d")
+    else:
+        run_cmd.append("--rm")
+    if args.port:
+        run_cmd.extend(["-p", args.port])
+    run_cmd.extend([
+        "-v", f"{assembled['app_dir']}:/app:ro",
+        "-e", "KILN_DELIVERY_MODE=partitioned",
+        "-e", "KILN_CONFIG_ENCRYPT=on" if manifest.get("has_policy") else "KILN_CONFIG_ENCRYPT=off",
+    ])
+    if assembled.get("policy_dir"):
+        run_cmd.extend([
+            "-v", f"{assembled['policy_dir']}:/run/kiln-policy:ro",
+            "-e", "KILN_POLICY_DIR=/run/kiln-policy",
+            "-e", "KILN_REQUIRE_POLICY=1",
+        ])
+    for item in args.env or []:
+        run_cmd.extend(["-e", item])
+    for item in args.volume or []:
+        run_cmd.extend(["-v", item])
+    run_cmd.append(image_id)
+
+    meta = {
+        "container": cname,
+        "instance_id": instance_id,
+        "base_dir": base_dir,
+        "image_id": image_id,
+        "app_dir": assembled["app_dir"],
+        "policy_dir": assembled.get("policy_dir"),
+    }
+    meta_path = os.path.join(assembled["instance_dir"], "start-meta.json")
+    Path(meta_path).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    if args.detach:
+        proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
+        if proc.returncode != 0:
+            cleanup_instance(base_dir, instance_id)
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise PartitionError(f"启动容器失败（码 {proc.returncode}）{(': ' + detail) if detail else ''}")
+        print(json.dumps({"status": "started", **meta}, ensure_ascii=False, indent=2))
+        return 0
+    proc = subprocess.run(run_cmd, check=False)
+    cleanup_instance(base_dir, instance_id)
+    return proc.returncode
+
+
+def _instance_from_container(name):
+    proc = subprocess.run(
+        ["docker", "inspect", "-f", "{{range .Mounts}}{{.Destination}}={{.Source}}\n{{end}}", name],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None, None
+    for line in (proc.stdout or "").splitlines():
+        if "=" not in line:
+            continue
+        dest, source = line.split("=", 1)
+        if dest != "/app" or not source:
+            continue
+        inst_dir = os.path.dirname(os.path.abspath(source))
+        base_name = os.path.basename(inst_dir)
+        if base_name.startswith("kiln-inst-"):
+            return os.path.dirname(inst_dir), base_name[len("kiln-inst-"):]
+    return None, None
+
+
+def _cmd_stop(args):
+    base_dir = args.base_dir
+    instance_id = args.instance_id
+    if args.name and (not base_dir or not instance_id):
+        found_base, found_inst = _instance_from_container(args.name)
+        base_dir = base_dir or found_base
+        instance_id = instance_id or found_inst
+    if args.name:
+        subprocess.run(["docker", "stop", "-t", str(args.timeout), args.name], check=False)
+        subprocess.run(["docker", "rm", "-fv", args.name], check=False)
+    if base_dir and instance_id:
+        cleanup_instance(base_dir, instance_id)
+    print(json.dumps({"status": "stopped", "name": args.name, "instance_id": instance_id}, ensure_ascii=False))
+    return 0
+
+
 def _cmd_compat_id(args):
     print(compute_compat_id(
         arch=args.arch,
@@ -205,6 +393,30 @@ def main(argv=None):
     p_c.add_argument("--base-dir", required=True)
     p_c.add_argument("--instance-id", required=True)
     p_c.set_defaults(func=_cmd_cleanup)
+
+    p_start = sub.add_parser("start", help="离线加载、装配并启动分区交付")
+    p_start.add_argument("delivery_dir")
+    p_start.add_argument("--trusted-pubkey", required=True)
+    p_start.add_argument("--core-key-file", default=None)
+    p_start.add_argument("--policy-key-file", default=None)
+    p_start.add_argument("--base-dir", default=None)
+    p_start.add_argument("--instance-id", default=None)
+    p_start.add_argument("--compat-id", default=None)
+    p_start.add_argument("--image-id", default=None)
+    p_start.add_argument("--name", default=None)
+    p_start.add_argument("--port", default=None, help="例如 127.0.0.1:18000:8000")
+    p_start.add_argument("--detach", action="store_true")
+    p_start.add_argument("--allow-disk", action="store_true")
+    p_start.add_argument("-e", "--env", action="append", default=[])
+    p_start.add_argument("-v", "--volume", action="append", default=[])
+    p_start.set_defaults(func=_cmd_start)
+
+    p_stop = sub.add_parser("stop", help="停止实例并清理装配目录")
+    p_stop.add_argument("--name", default=None)
+    p_stop.add_argument("--base-dir", default=None)
+    p_stop.add_argument("--instance-id", default=None)
+    p_stop.add_argument("--timeout", type=int, default=30)
+    p_stop.set_defaults(func=_cmd_stop)
 
     p_cid = sub.add_parser("compat-id", help="计算确定性兼容标识")
     p_cid.add_argument("--arch", default=None)

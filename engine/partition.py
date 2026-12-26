@@ -256,6 +256,9 @@ def pack_kpkg(
         "size": len(blob),
         "sha256": sha256_bytes(blob),
         "file_count": len(seen),
+        "seal_app": app_name,
+        "seal_version": version,
+        "seal_compat_id": compat_id,
     }
 
 

@@ -21,7 +21,8 @@ shift
 EXTRA_BUILD_ARGS=("$@")
 
 # 白名单校验额外 docker build 参数，防止绕过发布顺序、覆盖保留参数或导出含源码中间层。
-for arg in ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"}; do
+if ((${#EXTRA_BUILD_ARGS[@]})); then
+for arg in "${EXTRA_BUILD_ARGS[@]}"; do
   case "$arg" in
     --no-cache|--pull=false|--quiet|-q|--progress=*|--network=none) ;;
     --target|--target=*|--output|--output=*|-o|--build-arg|--build-arg=*|--cache-to|--cache-to=*|--secret|--secret=*|--ssh|--ssh=*)
@@ -34,6 +35,7 @@ for arg in ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"}; do
       ;;
   esac
 done
+fi
 
 CONF="${PROJECT_DIR}/pack.conf"
 if [ ! -f "$CONF" ]; then
@@ -54,7 +56,11 @@ source "$CONF"
 
 PROFILE="${PROFILE:-serve}"
 DELIVERY_MODE="${DELIVERY_MODE:-monolithic}"
-VERIFY_STRICT="${VERIFY_STRICT:-off}"
+if [[ "$DELIVERY_MODE" == partitioned ]]; then
+  VERIFY_STRICT="${VERIFY_STRICT:-on}"
+else
+  VERIFY_STRICT="${VERIFY_STRICT:-off}"
+fi
 
 case "$DELIVERY_MODE" in
   monolithic|partitioned) ;;
@@ -139,7 +145,12 @@ case "$CONFIG_ENCRYPT" in
       echo "!! CONFIG_ENCRYPT=on 时必须设置 CONFIG_GLOBS，例如 configs/*.yaml。" >&2
       exit 2
     fi
-    if [ -z "$(printenv KILN_CONFIG_KEY 2>/dev/null)" ]; then
+    if [ "$DELIVERY_MODE" = partitioned ]; then
+      if [ -z "${KILN_POLICY_KEY_FILE:-}" ] && [ -z "$(printenv KILN_POLICY_KEY 2>/dev/null)" ]; then
+        echo "!! 分区模式 CONFIG_ENCRYPT=on 时必须提供 KILN_POLICY_KEY_FILE 或 KILN_POLICY_KEY。" >&2
+        exit 2
+      fi
+    elif [ -z "$(printenv KILN_CONFIG_KEY 2>/dev/null)" ]; then
       echo "!! CONFIG_ENCRYPT=on 时必须 export KILN_CONFIG_KEY（可用 openssl rand -base64 32 生成，自己保管好）。" >&2
       exit 2
     fi
@@ -199,12 +210,12 @@ trap cleanup EXIT
 MANIFEST_REQ="$(mktemp)"
 EXPECTED_MANIFEST="$(mktemp)"
 
-python3 - "$MANIFEST_REQ" "$SRC_ABS" "$APP_NAME" "$VERSION" "$PROFILE" "$DELIVERY_MODE" "$CONFIG_ENCRYPT" "$START_CMD" "$PROTECT_GLOBS" "$CONFIG_GLOBS" "$PUBLIC_GLOBS" "$PACK_KEEP" "$EXCLUDE_GLOBS" "$CONFIG_MATERIALIZE" <<'PYEOF'
+python3 - "$ENGINE_DIR" "$MANIFEST_REQ" "$SRC_ABS" "$APP_NAME" "$VERSION" "$PROFILE" "$DELIVERY_MODE" "$CONFIG_ENCRYPT" "$START_CMD" "$PROTECT_GLOBS" "$CONFIG_GLOBS" "$PUBLIC_GLOBS" "$PACK_KEEP" "$EXCLUDE_GLOBS" "$CONFIG_MATERIALIZE" <<'PYEOF'
 import json, sys
-out, src_abs, app_name, version, profile, delivery_mode, cfg_enc, start_cmd = sys.argv[1:9]
-protect, config, public, keep, exclude, mat = sys.argv[9:15]
-def split_ws(s):
-    return [x for x in s.split() if x]
+engine, out, src_abs, app_name, version, profile, delivery_mode, cfg_enc, start_cmd = sys.argv[1:10]
+protect, config, public, keep, exclude, mat = sys.argv[10:16]
+sys.path.insert(0, engine)
+from manifest import parse_pack_conf_globs
 payload = {
     "src_abs": src_abs,
     "app_name": app_name,
@@ -213,12 +224,12 @@ payload = {
     "delivery_mode": delivery_mode,
     "config_encrypt": (cfg_enc == "on"),
     "start_cmd": start_cmd,
-    "protect_globs": split_ws(protect),
-    "config_globs": split_ws(config),
-    "public_globs": split_ws(public),
-    "pack_keep": split_ws(keep),
-    "exclude_globs": split_ws(exclude),
-    "config_materialize": split_ws(mat),
+    "protect_globs": parse_pack_conf_globs(protect, src_abs),
+    "config_globs": parse_pack_conf_globs(config, src_abs),
+    "public_globs": parse_pack_conf_globs(public, src_abs),
+    "pack_keep": parse_pack_conf_globs(keep, src_abs),
+    "exclude_globs": parse_pack_conf_globs(exclude, src_abs),
+    "config_materialize": parse_pack_conf_globs(mat, src_abs),
     "strict_partition": (delivery_mode == "partitioned"),
 }
 with open(out, "w", encoding="utf-8") as f:
@@ -229,7 +240,7 @@ python3 "${ENGINE_DIR}/manifest.py" build \
   --input-json "$MANIFEST_REQ" \
   --output "$EXPECTED_MANIFEST"
 
-BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-$(( RANDOM % 9000 + 1000 ))-$$"
+BUILD_ID="$(date -u +%Y%m%d%H%M%S)-$(( RANDOM % 9000 + 1000 ))-$$"
 BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 IMAGE_TAG="${APP_NAME}:${VERSION}"
 CAND_TAG="kiln-cand-${APP_NAME}-${BUILD_ID}"
@@ -276,6 +287,8 @@ rsync -a \
   "${KILN_SENSITIVE_RSYNC_ARGS[@]}" \
   --exclude='.git' \
   --exclude='.git/***' \
+  --exclude='delivery' \
+  --exclude='delivery/***' \
   --exclude='evidence/***' \
   --exclude='experiments/***' \
   --exclude='__pycache__/***' \
@@ -307,24 +320,37 @@ if [ "$CONFIG_ENCRYPT" = on ]; then
     echo "  [WARN] 这些配置不在 CONFIG_GLOBS 里，会以明文进镜像:" >&2
     printf '%s\n' "$UNENCRYPTED" | sed 's/^/    /' >&2
   fi
-  # 使用每次构建唯一的工具镜像标签，消除并发构建 kiln-config-tool:local 竞态。
-  CONFIG_TOOL_TAG="kiln-config-tool:${BUILD_ID}"
-  CONFIG_TOOL_IID="$(mktemp)"
-  echo "   加密配置（断网的一次性容器，唯一工具镜像）"
-  printf 'FROM %s\nRUN pip install --no-cache-dir cryptography\n' "$BUILDER_BASE" \
-    | docker build -q --iidfile "$CONFIG_TOOL_IID" -t "$CONFIG_TOOL_TAG" - >/dev/null
-  CONFIG_TOOL_ID="$(cat "$CONFIG_TOOL_IID")"
-  rm -f "$CONFIG_TOOL_IID"
-  docker run --rm --network none \
-    --user "$(id -u):$(id -g)" \
-    -e KILN_CONFIG_KEY \
-    -e PYTHONDONTWRITEBYTECODE=1 \
-    -v "${SRC_ABS}:/kiln/in:ro" \
-    -v "${BUILD_CTX}:/kiln/out" \
-    -v "${ENGINE_DIR}:/kiln/tool:ro" \
-    "$CONFIG_TOOL_ID" \
-    python /kiln/tool/encrypt_config.py /kiln/in /kiln/out "${CONFIG_FILES[@]}"
-  printf '%s\n' "${CONFIG_FILES[@]}" > "${BUILD_CTX}/.kiln/config.list"
+  if [ "$DELIVERY_MODE" = partitioned ]; then
+    echo "   分区模式：策略明文留在构建侧，稍后封装进 policy.kpkg"
+  else
+    # 优先在打包机本地加密，避免为一次性工具镜像联网安装 cryptography。
+    if python3 -c "import cryptography" >/dev/null 2>&1; then
+      echo "   加密配置（打包机本地，密钥不进 docker build）"
+      python3 "${ENGINE_DIR}/encrypt_config.py" "$SRC_ABS" "$BUILD_CTX" "${CONFIG_FILES[@]}"
+    else
+      CONFIG_TOOL_TAG="kiln-config-tool:${BUILD_ID}"
+      CONFIG_TOOL_IID="$(mktemp)"
+      echo "   加密配置（断网的一次性容器；底座须预装 cryptography）"
+      if ! printf 'FROM %s\nRUN python -c "import cryptography"\n' "$BUILDER_BASE" \
+        | docker build -q --network none --iidfile "$CONFIG_TOOL_IID" -t "$CONFIG_TOOL_TAG" - >/dev/null; then
+        echo "  [WARN] BUILDER_BASE 未预装 cryptography，本次工具镜像将联网安装；离线环境请预装或在打包机安装该库。" >&2
+        printf 'FROM %s\nRUN pip install --no-cache-dir cryptography\n' "$BUILDER_BASE" \
+          | docker build -q --iidfile "$CONFIG_TOOL_IID" -t "$CONFIG_TOOL_TAG" - >/dev/null
+      fi
+      CONFIG_TOOL_ID="$(cat "$CONFIG_TOOL_IID")"
+      rm -f "$CONFIG_TOOL_IID"
+      docker run --rm --network none \
+        --user "$(id -u):$(id -g)" \
+        -e KILN_CONFIG_KEY \
+        -e PYTHONDONTWRITEBYTECODE=1 \
+        -v "${SRC_ABS}:/kiln/in:ro" \
+        -v "${BUILD_CTX}:/kiln/out" \
+        -v "${ENGINE_DIR}:/kiln/tool:ro" \
+        "$CONFIG_TOOL_ID" \
+        python /kiln/tool/encrypt_config.py /kiln/in /kiln/out "${CONFIG_FILES[@]}"
+    fi
+    printf '%s\n' "${CONFIG_FILES[@]}" > "${BUILD_CTX}/.kiln/config.list"
+  fi
 fi
 
 # serve 和 train 均放入 kiln_config.py，统一配置读取路径。
@@ -353,7 +379,9 @@ printf '%s\n' "$HEALTHCHECK_CMD" > "${BUILD_CTX}/.kiln/health_cmd.sh"
 set -f
 printf '%s\n' ${REQUIRED_ENV:-} > "${BUILD_CTX}/.kiln/required_env.list"
 set +f
-[ "$CONFIG_ENCRYPT" = on ] && echo KILN_CONFIG_KEY >> "${BUILD_CTX}/.kiln/required_env.list"
+if [ "$CONFIG_ENCRYPT" = on ] && [ "$DELIVERY_MODE" != partitioned ]; then
+  echo KILN_CONFIG_KEY >> "${BUILD_CTX}/.kiln/required_env.list"
+fi
 
 sh_quote() {
   local value="$1"
@@ -372,6 +400,117 @@ sh_quote() {
   printf 'CONFIG_MATERIALIZE=%s\n' "$(sh_quote "$CONFIG_MATERIALIZE")"
 } > "${BUILD_CTX}/.kiln/profile.conf"
 chmod +x "${BUILD_CTX}/.kiln/"*.sh
+
+if [ "$DELIVERY_MODE" = partitioned ]; then
+  echo "-- 2/3 分区构建 Runtime / Core / Policy"
+  for req in KILN_SIGNING_KEY KILN_TRUSTED_PUBKEY; do
+    if [ -z "${!req:-}" ] || [ ! -f "${!req}" ]; then
+      echo "!! 分区模式必须设置 ${req} 为密钥文件路径。" >&2
+      exit 2
+    fi
+  done
+  KEY_TMP="$(mktemp -d)"
+  CORE_KEY_FILE="${KILN_CORE_KEY_FILE:-}"
+  POLICY_KEY_FILE="${KILN_POLICY_KEY_FILE:-}"
+  if [ -z "$CORE_KEY_FILE" ]; then
+    if [ -z "$(printenv KILN_CORE_KEY 2>/dev/null)" ]; then
+      echo "!! 分区模式必须提供 KILN_CORE_KEY_FILE 或 KILN_CORE_KEY。" >&2
+      exit 2
+    fi
+    CORE_KEY_FILE="${KEY_TMP}/core.key"
+    printf '%s\n' "$KILN_CORE_KEY" > "$CORE_KEY_FILE"
+    chmod 600 "$CORE_KEY_FILE"
+  fi
+  if [ "$CONFIG_ENCRYPT" = on ] && [ -z "$POLICY_KEY_FILE" ]; then
+    POLICY_KEY_FILE="${KEY_TMP}/policy.key"
+    printf '%s\n' "$KILN_POLICY_KEY" > "$POLICY_KEY_FILE"
+    chmod 600 "$POLICY_KEY_FILE"
+  fi
+  DELIVERY_DIR="${KILN_DELIVERY_DIR:-${PROJECT_DIR}/delivery}"
+  DELIVERY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kiln-delivery-XXXXXX")"
+  EVIDENCE_OUT="$(mktemp)"
+  EXTRA_JSON="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"})"
+  PART_ARGS=(
+    --expected "$EXPECTED_MANIFEST"
+    --src-abs "$SRC_ABS"
+    --compile-ctx "$BUILD_CTX"
+    --profile-dir "$PROFILE_DIR"
+    --profile "$PROFILE"
+    --delivery-tmp "$DELIVERY_TMP"
+    --evidence-out "$EVIDENCE_OUT"
+    --app-name "$APP_NAME"
+    --version "$VERSION"
+    --build-id "$BUILD_ID"
+    --built-at "$BUILT_AT"
+    --builder-base "$BUILDER_BASE"
+    --runtime-base "$RUNTIME_BASE"
+    --pip-requirements "$PIP_REQUIREMENTS"
+    --pip-install-args "$PIP_INSTALL_ARGS"
+    --runtime-uid "$RUNTIME_UID"
+    --runtime-gid "$RUNTIME_GID"
+    --expose-port "$EXPOSE_PORT"
+    --output-dir "$OUTPUT_DIR"
+    --cand-tag "$CAND_TAG"
+    --signing-key "$KILN_SIGNING_KEY"
+    --trusted-pubkey "$KILN_TRUSTED_PUBKEY"
+    --core-key-file "$CORE_KEY_FILE"
+    --extra-build-args "$EXTRA_JSON"
+  )
+  if [ -n "$POLICY_KEY_FILE" ]; then
+    PART_ARGS+=(--policy-key-file "$POLICY_KEY_FILE")
+  fi
+  if [ "$VERIFY_STRICT" = on ]; then
+    PART_ARGS+=(--strict)
+  fi
+  if ! python3 "${ENGINE_DIR}/pack_partitioned.py" "${PART_ARGS[@]}"; then
+    rm -rf "$DELIVERY_TMP" "$KEY_TMP"
+    echo "!! 分区构建失败" >&2
+    exit 1
+  fi
+  echo
+  echo "-- 3/3 验收分区交付候选"
+  VERIFY_RC=0
+  KILN_EXPECTED_MANIFEST="$EXPECTED_MANIFEST" \
+  KILN_TRUSTED_PUBKEY="$KILN_TRUSTED_PUBKEY" \
+  KILN_CORE_KEY_FILE="$CORE_KEY_FILE" \
+  KILN_POLICY_KEY_FILE="$POLICY_KEY_FILE" \
+  KILN_VERIFY_STRICT="$VERIFY_STRICT" \
+  bash "${ENGINE_DIR}/verify_partitioned.sh" "$PROJECT_DIR" "$DELIVERY_TMP" || VERIFY_RC=$?
+  if [ "$VERIFY_RC" -eq 0 ]; then
+    mkdir -p "$DELIVERY_DIR"
+    # 提交到正式目录：先写临时名再替换，失败保留旧版本。
+    COMMIT_TMP="${DELIVERY_DIR}.commit-$$"
+    rm -rf "$COMMIT_TMP"
+    mkdir -p "$COMMIT_TMP"
+    cp -a "$DELIVERY_TMP/runtime.tar" "$DELIVERY_TMP/core.kpkg" "$DELIVERY_TMP/manifest.json" "$COMMIT_TMP/"
+    if [ -f "$DELIVERY_TMP/policy.kpkg" ]; then
+      cp -a "$DELIVERY_TMP/policy.kpkg" "$COMMIT_TMP/"
+    fi
+    if [ -d "$DELIVERY_DIR" ] && [ -f "$DELIVERY_DIR/manifest.json" ]; then
+      OLD_DIR="${DELIVERY_DIR}.prev-$$"
+      mv "$DELIVERY_DIR" "$OLD_DIR"
+      if mv "$COMMIT_TMP" "$DELIVERY_DIR"; then
+        rm -rf "$OLD_DIR"
+      else
+        mv "$OLD_DIR" "$DELIVERY_DIR"
+        echo "!! 提交交付目录失败，已保留旧版本" >&2
+        VERIFY_RC=1
+      fi
+    else
+      rm -rf "$DELIVERY_DIR"
+      mv "$COMMIT_TMP" "$DELIVERY_DIR"
+    fi
+    echo "== 完成 =="
+    echo "交付目录: $DELIVERY_DIR"
+    echo "runtime image: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_id"])' "$DELIVERY_DIR/manifest.json")"
+  else
+    echo "== 分区构建成功，但验收未通过；未覆盖正式交付目录 ${DELIVERY_DIR} ==" >&2
+  fi
+  rm -rf "$DELIVERY_TMP" "$KEY_TMP" "$EVIDENCE_OUT"
+  docker image rm -f "$CAND_TAG" >/dev/null 2>&1 || true
+  CAND_TAG=""
+  exit "$VERIFY_RC"
+fi
 
 echo "-- 2/3 docker build（候选标签 + --iidfile 固定不可变 Image ID）"
 BUILD_ARGS=(

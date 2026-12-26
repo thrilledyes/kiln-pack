@@ -7,6 +7,7 @@ set -eu
 
 # 启动器等运行期配置（pack.sh 写入）
 . /app/.kiln/profile.conf
+export CONFIG_ENCRYPT KILN_CONFIG_ENCRYPT="${CONFIG_ENCRYPT:-off}"
 
 echo "[kiln] app=${KILN_APP} version=${KILN_VERSION} build_id=${KILN_BUILD_ID} built_at=${KILN_BUILT_AT}"
 echo "[kiln] profile=train launcher=${LAUNCHER} nproc=${NPROC_PER_NODE} output=${OUTPUT_DIR} config_encrypt=${CONFIG_ENCRYPT}"

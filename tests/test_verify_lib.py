@@ -64,6 +64,24 @@ class TestVerifyLib(unittest.TestCase):
             res, _ = verify_lib.scan_image_archive(str(t2), control_marker="CTRL")
         self.assertEqual(verify_lib.summarize_results(res)["overall"], "ERROR")
 
+        # 一层截断损坏，另一层控制样本正常：必须 ERROR，不能因控制样本而 PASS
+        import gzip
+        t3 = self.root / "truncated_layer.tar"
+        good = gzip.compress(b"CTRL ok")
+        truncated = gzip.compress(b"payload-without-secret")[:8]
+        _make_docker_save_tar(t3, [("layer1.tar.gz", truncated), ("layer2.tar.gz", good)])
+        res, _ = verify_lib.scan_image_archive(str(t3), control_marker="CTRL")
+        self.assertEqual(verify_lib.summarize_results(res)["overall"], "ERROR")
+
+        # 报告写入失败必须抛错，不能假装验收完成
+        blocked = self.root / "not-a-dir"
+        blocked.write_text("x", encoding="utf-8")
+        with self.assertRaises(OSError):
+            verify_lib.write_report({"overall": "PASS"}, str(blocked / "report.json"))
+
+        # docker inspect 失败记 ERROR
+        self.assertEqual(verify_lib.evaluate_stop_result(0, 125, "0").status, "ERROR")
+
     def test_v02_canary_in_deleted_layer_caught_without_leaking_value(self):
         """V02: 旧层（后续层删除）中的合成 canary 被拦截，且报告不含 canary 原值。"""
         canary = "SYNTHETIC_CANARY_9f8e7d6c5b"

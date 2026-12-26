@@ -116,8 +116,9 @@ bash engine/pack.sh tests/demo-train
 - **GPU 验收失败时，日志筛选挑不出编译器的错误行**，ninja / nvcc 的真实报错要自己翻完整日志。
 - **builder 只会用 `apt-get` 装编译器。** 底座自带 `gcc` 和 `Python.h` 时没问题；昇腾 EulerOS / openEuler 这类 `yum`/`dnf` 底座又没有编译器时会编译失败。
 - **不支持跨架构和跨 Python 版本**，builder 和 runtime 必须一致。
-- **`__init__.py` 不能编译，递归 glob 会命中它而失败**，`PROTECT_GLOBS` 实际上只能逐个文件列；`CONFIG_GLOBS` 也不支持 `**`。
-- **只保护 `.py`。** serve 的 YAML / JSON / 模板仍是明文；配置加密只有 train 有。
+- **`__init__.py` 仍不能编译。** `PROTECT_GLOBS` 已支持真正的递归 `**`，但命中 `__init__.py` / `__main__.py` 会明确报错，需要把它们留在公开入口。
+- **`CONFIG_GLOBS` 第一版仍不支持 `**`**，会在文件系统展开前拒绝。
+- **serve 已支持配置加密**；分区模式下策略走 `policy.kpkg`，不再依赖把密文放进 Runtime 镜像。
 
 **没验证过的环境**
 
@@ -137,7 +138,7 @@ bash engine/pack.sh tests/demo-train
 - **零热路径开销**：验签、解密和装配仅在业务进程启动前执行一次，无常驻 daemon、sidecar、import hook、懒解密或请求级校验；装配完成后使用标准 Python import 和原有调用路径，推理热路径新增保护操作数为 0。
 - **保护边界**：防止未取得外部密钥时离线读取受保护源码、编译产物及策略配方，防止篡改与跨版本混装；但**不能**阻止持有合法密钥、控制宿主机或读取已装配目录/运行内存的运行方获取内容，也不承诺二进制不可逆或阻止完整合法旧版本被重放。
 - **仅更新 Policy**：通过 `engine/kiln_cli.py update-policy` 复用完全相同的 `runtime.tar`、`core.kpkg` 和 `compat_id`，仅重签新 `manifest.json` 并核对未变产物摘要不变。
-- **当前环境说明**：无 Docker/GPU 时仅完成单元测试、模拟故障验收与热路径 AST 结构审计（硬件性能基准脚本 `tests/bench_hotpath.py` 输出 `NOT_RUN_NO_HARDWARE`）。
+- **当前环境说明**：CPU/Docker 可跑分区 serve/train demo 与单镜像回归子集。硬件 B/C 对照未跑，`tests/bench_hotpath.py bench-status` 输出 `NOT_RUN_NO_HARDWARE`。结构检查通过不等于硬件性能已验证。
 
 ## 许可证
 

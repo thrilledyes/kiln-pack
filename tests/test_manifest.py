@@ -69,6 +69,10 @@ class TestManifestSelection(unittest.TestCase):
             config_encrypt=True,
         )
         self.assertEqual(exp["policy"], ["configs/my policy.yaml"])
+        self.assertEqual(
+            manifest.parse_pack_conf_globs("configs/my policy.yaml", self.root),
+            ["configs/my policy.yaml"],
+        )
 
         with self.assertRaises(manifest.ManifestError):
             manifest.build_expected_manifest(
@@ -105,6 +109,22 @@ class TestManifestSelection(unittest.TestCase):
                 public_globs=["main.py"],
                 delivery_mode="partitioned",
             )
+
+    def test_rebuild_ignores_existing_delivery_dir(self):
+        """再次打包时，项目下已有的 delivery/ 四件套不能被当成未归属源文件。"""
+        _touch(self.root, "main.py")
+        _touch(self.root, "logic.py")
+        _touch(self.root, "delivery/runtime.tar", "not-source")
+        _touch(self.root, "delivery/manifest.json", "{}")
+        exp = manifest.build_expected_manifest(
+            src_abs=self.root,
+            protect_globs=["logic.py"],
+            public_globs=["main.py"],
+            delivery_mode="partitioned",
+            start_cmd="python main.py",
+        )
+        self.assertNotIn("delivery/runtime.tar", exp["src_snapshot"])
+        self.assertEqual(exp["public"], ["main.py"])
 
     def test_m03_symlink_traversal_reserved_and_output_dir(self):
         """M03: 拒绝符号链接、越界、保留 .kiln 路径及危险 OUTPUT_DIR。"""

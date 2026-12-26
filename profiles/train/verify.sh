@@ -100,6 +100,10 @@ else
   ok "无敏感文件"
 fi
 
+if [[ -z "${SECRET_MARKER:-}" ]]; then
+  echo "  [WARN] 没设 SECRET_MARKER，跳过机密标记扫描，这一项没有验证过。"
+fi
+
 echo "== 3. 镜像元数据不含来源痕迹 =="
 kiln_check_origin "$IMAGE_REF" "$ORIGIN_MARKERS"
 
@@ -127,6 +131,7 @@ TEE_RC="${PIPE_RCS[1]}"
 if [[ "$TEE_RC" -ne 0 ]]; then
   err "写入验收日志失败（tee rc=${TEE_RC}）"
 fi
+echo "    作业退出码: $RC"
 if [[ "$RC" -eq 0 ]]; then
   ok "训练作业正常退出（码 0）"
 else
@@ -135,9 +140,9 @@ fi
 
 if [[ -n "${VERIFY_LOG_CONTAINS:-}" ]]; then
   if grep -qF -- "$VERIFY_LOG_CONTAINS" "$RUN_LOG"; then
-    ok "日志包含 ${VERIFY_LOG_CONTAINS}"
+    ok "日志里有 ${VERIFY_LOG_CONTAINS}"
   else
-    bad "日志缺少 ${VERIFY_LOG_CONTAINS}"
+    bad "日志里没有 ${VERIFY_LOG_CONTAINS}"
   fi
 fi
 
@@ -157,7 +162,10 @@ if [[ "${VERIFY_LOSS:-on}" == off ]]; then
 fi
 LOSS_RES="$(python3 "${ENGINE_DIR}/verify_lib.py" loss "${LOSS_ARGS[@]}" 2>&1)"
 LOSS_RC=$?
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import verify_lib; s=verify_lib.parse_losses(open(sys.argv[2],encoding="utf-8",errors="replace").read(), sys.argv[3]);
+print("    loss first=%s last=%s" % (s[0][0], s[-1][0]) if s else "    loss first= last=")' "${ENGINE_DIR}" "$RUN_LOG" "$LOSS_TAG"
 if [[ "${VERIFY_LOSS:-on}" == off ]]; then
+  echo "  [WARN] VERIFY_LOSS=off，跳过 loss 检查，这一项没有验证过。"
   skip "VERIFY_LOSS=off，跳过 loss 趋势检查"
 elif [[ "$LOSS_RC" -eq 0 ]]; then
   ok "loss 校验通过: ${LOSS_RES}"
@@ -182,7 +190,7 @@ else
   WRONG_KEY="$(head -c 32 /dev/urandom | base64)"
   WRONG_LOG="$(timeout 60 docker run --rm ${VERIFY_DOCKER_ARGS:-} ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${SMOKE_ARGS[@]+"${SMOKE_ARGS[@]}"} -e "KILN_CONFIG_KEY=${WRONG_KEY}" -v "$WRONG_OUT:$OUTPUT_DIR" "$IMAGE_REF" 2>&1)"; WRONG_RC=$?
   if [[ "$WRONG_RC" -ne 0 ]] && printf '%s\n' "$WRONG_LOG" | grep -qF '解密失败'; then
-    ok "错密钥时解密失败并中止（码 ${WRONG_RC}）"
+    ok "错误密钥时解密失败，作业中止（码 ${WRONG_RC}）"
   else
     bad "错密钥时未按预期解密失败（码 ${WRONG_RC}）"
   fi
@@ -204,7 +212,8 @@ else
     KILN_VERIFY_CONFIG_MARKER="${CONFIG_MARKER:-}" \
     python3 "${ENGINE_DIR}/verify_lib.py" scan-archive "${SCAN_ARGS[@]}" >/dev/null || SCAN_RC=$?
     if [[ "$SCAN_RC" -eq 0 ]]; then
-      ok "镜像全部有效层扫描通过（控制样本 KILNCFG1 命中，无泄漏）"
+      ok "控制样本扫到了，镜像层扫描有效"
+      ok "所有镜像层里无配置明文"
     else
       err "镜像层扫描未通过（详见脱敏结果: $(cat "$SCAN_REPORT" 2>/dev/null || echo '无报告')）"
     fi
@@ -236,12 +245,12 @@ else
     elif [[ "$EXIT_CODE" == "137" ]]; then
       bad "docker stop 后作业被强杀（退出码 137）"
     else
-      ok "docker stop 后作业退出（码 ${EXIT_CODE}）"
+      ok "docker stop 后作业正常退出（码 ${EXIT_CODE}）"
     fi
   elif [[ "$(docker logs "$STOP_NAME" 2>&1 || true)" == *'[kiln] 起训: '* ]]; then
     unknown "作业太短，在发出停止信号前已结束，未能验证 SIGTERM"
   else
-    bad "作业未能启动，无法验证停止信号"
+    bad "作业没有起来，无法验证停止信号（码 $(docker inspect -f '{{.State.ExitCode}}' "$STOP_NAME" 2>/dev/null)）"
     kiln_show_failure_log "$STOP_NAME" || true
   fi
 fi

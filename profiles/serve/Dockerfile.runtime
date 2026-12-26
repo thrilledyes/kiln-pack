@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+# 分区模式运行镜像：只拷贝公开入口、启动器和公共依赖。
+# 受保护 .so 与策略配方不进入本镜像，启动前由装配步骤挂载。
+
+ARG RUNTIME_BASE=python:3.11-slim-bookworm
+FROM ${RUNTIME_BASE} AS runtime
+LABEL kiln.runtime.begin="1"
+USER root
+ARG PIP_INSTALL_ARGS=""
+ARG KILN_APP=app
+ARG KILN_VERSION=dev
+ARG KILN_BUILD_ID=unknown
+ARG KILN_BUILT_AT=unknown
+ARG PIP_REQUIREMENTS=""
+ARG EXPOSE_PORT=8000
+ARG KILN_UID=10001
+ARG KILN_GID=10001
+ENV PYTHONPATH=/app/.kiln/lib${PYTHONPATH:+:${PYTHONPATH}}
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    KILN_APP=${KILN_APP} \
+    KILN_VERSION=${KILN_VERSION} \
+    KILN_BUILD_ID=${KILN_BUILD_ID} \
+    KILN_BUILT_AT=${KILN_BUILT_AT} \
+    HOME=/home/appuser \
+    KILN_DELIVERY_MODE=partitioned
+WORKDIR /app
+COPY . /app
+RUN find /app -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true; \
+    find /app -name '*.pyc' -delete 2>/dev/null || true
+RUN set -eux; \
+    if [ -n "${PIP_REQUIREMENTS}" ] && [ -f "/app/${PIP_REQUIREMENTS}" ]; then \
+      pip install --no-cache-dir ${PIP_INSTALL_ARGS} -r "/app/${PIP_REQUIREMENTS}"; \
+    fi
+RUN groupadd -o -g "${KILN_GID}" appuser \
+ && useradd -o -u "${KILN_UID}" -g "${KILN_GID}" -m -d /home/appuser -s /usr/sbin/nologin appuser \
+ && chmod -R u+rX,go+rX,a-w /app \
+ && chown -R appuser:appuser /home/appuser
+USER appuser
+LABEL kiln.app="${KILN_APP}" \
+      kiln.version="${KILN_VERSION}" \
+      kiln.build_id="${KILN_BUILD_ID}" \
+      kiln.built_at="${KILN_BUILT_AT}" \
+      kiln.delivery_mode="partitioned"
+EXPOSE ${EXPOSE_PORT}
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["/bin/sh", "/app/.kiln/healthcheck.sh"]
+ENTRYPOINT ["/bin/sh", "/app/.kiln/launch.sh"]

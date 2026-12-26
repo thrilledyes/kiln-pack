@@ -30,7 +30,7 @@ SENSITIVE_NAMES = (
     "credentials.json", "service-account*.json",
 )
 SENSITIVE_DIRS = (".ssh", ".aws", ".gnupg")
-BUILD_ONLY_DIRS = (".git", "evidence", "experiments", "__pycache__")
+BUILD_ONLY_DIRS = (".git", "delivery", "evidence", "experiments", "__pycache__")
 BUILD_ONLY_SUFFIXES = (".pyc", ".pyo", ".so", ".pyd", ".c", ".pyx")
 RESERVED_ROOT_NAMES = (".kiln",)
 FORBIDDEN_OUTPUT_DIRS = ("/", "/app", "/opt/kiln", "/bin", "/usr", "/etc", "/lib", "/var", "/proc", "/sys", "/dev")
@@ -135,7 +135,7 @@ def validate_glob_pattern(pattern, kind, allow_globstar):
         raise ManifestError(f"{kind} 必须是源码目录内的相对路径，拒绝绝对路径: {pattern}")
     parts = pat.split("/")
     if any(p == ".." for p in parts):
-        raise ManifestError(f"{kind} 禁止使用 .. 越界: {pattern}")
+        raise ManifestError(f"{kind} 必须是源码目录内的相对路径，禁止使用 .. 越界: {pattern}")
     if parts[0] in RESERVED_ROOT_NAMES:
         raise ManifestError(f"{kind} 禁止引用保留目录 .kiln: {pattern}")
     if not allow_globstar and "**" in pat:
@@ -179,7 +179,64 @@ def parse_pattern_list(raw):
     text = str(raw).strip()
     if not text:
         return []
+    if text.startswith("["):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ManifestError(f"结构化 glob 列表不是合法 JSON: {exc}") from None
+        if not isinstance(data, list):
+            raise ManifestError("结构化 glob 必须是 JSON 数组")
+        return [str(x) for x in data if str(x) != ""]
     return text.split()
+
+
+def parse_pack_conf_globs(raw, src_abs=None):
+    """解析 pack.conf 中的 glob 字段。
+
+    优先 JSON 数组或按行分隔，以无损保留带空格的真实路径。
+    旧式空格分隔仍可用；若整段恰好是源码树中的一个真实路径，则视为单条规则。
+    无法表达的带空格模式明确拒绝，避免被拆成多个错误模式。
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(x) for x in raw if str(x) != ""]
+    text = str(raw).strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        return parse_pattern_list(text)
+    if "\n" in text:
+        items = []
+        for line in text.splitlines():
+            item = line.strip()
+            if item:
+                items.append(item)
+        return items
+    if src_abs and os.path.isfile(os.path.join(src_abs, text)):
+        return [text.replace("\\", "/")]
+    if " " in text:
+        tokens = text.split()
+        # 旧式：每个 token 都不含需要保留的空格路径
+        if src_abs:
+            spaced = [
+                tok for tok in tokens
+                if not os.path.exists(os.path.join(src_abs, tok)) and ("*" not in tok and "?" not in tok and "[" not in tok)
+            ]
+            # 若拆开后的字面路径都不存在，且原文含空格，拒绝以免误拆文件名
+            existing_or_glob = []
+            for tok in tokens:
+                if any(ch in tok for ch in "*?["):
+                    existing_or_glob.append(tok)
+                elif os.path.exists(os.path.join(src_abs, tok)):
+                    existing_or_glob.append(tok)
+            if len(existing_or_glob) != len(tokens):
+                raise ManifestError(
+                    f"旧式空格分隔规则无法表达含空格的路径: {text!r}。"
+                    " 请改用 JSON 数组或一行一条规则。"
+                )
+        return tokens
+    return [text]
 
 
 def sha256_file(path):
@@ -190,7 +247,7 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def scan_source_tree(root_abs, ignore_dirs=(".git",)):
+def scan_source_tree(root_abs, ignore_dirs=(".git", "delivery")):
     """安全扫描源树，拒绝符号链接（含目录符号链接）和特殊文件，检测规范化冲突。"""
     root_abs = os.path.abspath(root_abs)
     if not os.path.isdir(root_abs) or os.path.islink(root_abs):
@@ -242,7 +299,7 @@ def _select_by_patterns(all_files, patterns, kind, allow_globstar, require_match
         pat = validate_glob_pattern(raw_pat, kind, allow_globstar=allow_globstar)
         matched = [rel for rel in all_files if match_glob(pat, rel)]
         if require_match and not matched:
-            raise ManifestError(f"{kind} 的 '{raw_pat}' 没有匹配到任何文件", exit_code=3)
+            raise ManifestError(f"{kind} 的 '{raw_pat}' 没有匹配到文件")
         selected.update(matched)
     return sorted(selected)
 

@@ -111,7 +111,12 @@ else
   KILN_VERIFY_CONFIG_MARKER="${CONFIG_MARKER:-}" \
   python3 "${ENGINE_DIR}/verify_lib.py" scan-archive "${SCAN_ARGS[@]}" >/dev/null || SCAN_RC=$?
   if [[ "$SCAN_RC" -eq 0 ]]; then
-    ok "镜像全部有效层扫描通过（控制样本已命中，标记未泄漏）"
+    ok "控制样本扫到了，文件系统扫描有效"
+    if [[ -z "${SECRET_MARKER:-}" ]]; then
+      echo "  [WARN] 没设 SECRET_MARKER，跳过机密标记扫描，这一项没有验证过。"
+    else
+      ok "文本文件无标记"
+    fi
   else
     err "镜像层扫描未通过（详见脱敏结果: $(cat "$SCAN_REPORT" 2>/dev/null || echo '无报告')）"
   fi
@@ -146,6 +151,7 @@ if [[ "${HEALTHCHECK_CMD:-true}" == true ]]; then
   if [[ "$VERIFY_STRICT" == on ]]; then
     bad "严格模式禁止 HEALTHCHECK_CMD=true 冒充服务可用"
   else
+    echo "  [WARN] 没设 HEALTHCHECK_CMD，判断不了服务有没有真正起来。"
     skip "未设 HEALTHCHECK_CMD（非严格模式允许）"
   fi
 fi
@@ -164,12 +170,12 @@ while [[ "$SECONDS" -lt "$VERIFY_TIMEOUT" ]]; do
 done
 
 if [[ "$HEALTHY" -eq 1 ]]; then
-  ok "健康检查通过（等待 ${SECONDS}s）"
+    ok "健康检查通过（等了 ${SECONDS} 秒）"
 elif [[ "$(docker inspect -f '{{.State.Running}}' "$CNAME" 2>/dev/null)" != true ]]; then
   bad "服务提前退出（码 $(docker inspect -f '{{.State.ExitCode}}' "$CNAME" 2>/dev/null || echo unknown)）"
   kiln_show_failure_log "$CNAME" || true
 else
-  bad "${VERIFY_TIMEOUT}s 内健康检查未通过"
+  bad "${VERIFY_TIMEOUT} 秒内健康检查没有通过（模型加载慢的服务可以调大 VERIFY_TIMEOUT）"
   kiln_show_failure_log "$CNAME" || true
 fi
 
@@ -177,6 +183,7 @@ if [[ -z "${VERIFY_CMD:-}" ]]; then
   if [[ "$VERIFY_STRICT" == on ]]; then
     bad "严格模式必须提供真实业务探针 VERIFY_CMD"
   else
+    echo "  [WARN] 没设 VERIFY_CMD，只确认了服务健康，没有验证接口和受保护逻辑。"
     skip "未设 VERIFY_CMD，未验证业务接口"
   fi
 elif [[ "$HEALTHY" -eq 1 ]]; then
@@ -202,7 +209,7 @@ if [[ "$(docker inspect -f '{{.State.Running}}' "$CNAME" 2>/dev/null)" == true ]
   elif [[ "$EXIT_CODE" == "137" ]]; then
     bad "docker stop 后服务被强杀（退出码 137）"
   else
-    ok "docker stop 后服务正常退出（退出码 ${EXIT_CODE}）"
+    ok "docker stop 后服务正常退出（码 ${EXIT_CODE}）"
   fi
 else
   unknown "服务已不在运行，无法验证停止信号"
