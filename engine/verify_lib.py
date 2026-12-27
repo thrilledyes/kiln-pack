@@ -705,20 +705,26 @@ def _run(cmd: Sequence[str], env: Optional[dict] = None, timeout: Optional[int] 
     return subprocess.run(cmd, check=False, capture_output=True, text=True, env=env, timeout=timeout)
 
 
+PACK_CONF_WHITELIST = (
+    "APP_NAME", "VERSION", "PROFILE", "DELIVERY_MODE",
+    "VERIFY_STRICT", "EXPOSE_PORT", "VERIFY_HOST_PORT", "VERIFY_TIMEOUT", "VERIFY_STOP_TIMEOUT",
+    "HEALTHCHECK_CMD", "VERIFY_CMD", "VERIFY_START_CMD", "VERIFY_ENV", "VERIFY_DOCKER_ARGS",
+    "VERIFY_LOG_CONTAINS", "VERIFY_LOSS", "LOSS_TAG", "CKPT_GLOB", "OUTPUT_DIR", "CONFIG_ENCRYPT",
+    "SECRET_MARKER", "CONFIG_MARKER", "ORIGIN_MARKERS", "PACK_KEEP", "LAUNCHER", "RUNTIME_UID", "RUNTIME_GID",
+)
+
+
 def _load_pack_conf(project_dir: str) -> dict:
-    """用 bash 安全读取 pack.conf 中的变量并序列化为 JSON，避免自写解析器失真。"""
+    """读取受信任 pack.conf 白名单字段。同一次 pack.sh 任务优先消费 KILN_PACK_CONF_JSON，避免重复读取。"""
+    preloaded = os.environ.get("KILN_PACK_CONF_JSON", "").strip()
+    if preloaded:
+        data = json.loads(preloaded)
+        if not isinstance(data, dict):
+            raise RuntimeError("KILN_PACK_CONF_JSON 不是合法 JSON 对象")
+        return {k: str(data.get(k, "") or "") for k in PACK_CONF_WHITELIST}
     conf_path = os.path.join(project_dir, "pack.conf")
     if not os.path.isfile(conf_path):
         raise RuntimeError(f"找不到 {conf_path}")
-    script = (
-        'set -e; source "$1"; '
-        'python3 -c \'import json,os; keys=["APP_NAME","VERSION","PROFILE","DELIVERY_MODE",'
-        '"VERIFY_STRICT","EXPOSE_PORT","VERIFY_HOST_PORT","VERIFY_TIMEOUT","VERIFY_STOP_TIMEOUT",'
-        '"HEALTHCHECK_CMD","VERIFY_CMD","VERIFY_START_CMD","VERIFY_ENV","VERIFY_DOCKER_ARGS",'
-        '"VERIFY_LOG_CONTAINS","VERIFY_LOSS","LOSS_TAG","CKPT_GLOB","OUTPUT_DIR","CONFIG_ENCRYPT",'
-        '"SECRET_MARKER","CONFIG_MARKER","ORIGIN_MARKERS","PACK_KEEP","LAUNCHER","RUNTIME_UID","RUNTIME_GID"]; '
-        'print(json.dumps({k: os.environ.get(k, "") for k in keys}))\''
-    )
     keys_export = (
         'set -a; source "$1"; set +a; '
         'python3 -c \'import json,os; keys=["APP_NAME","VERSION","PROFILE","DELIVERY_MODE",'
@@ -728,7 +734,6 @@ def _load_pack_conf(project_dir: str) -> dict:
         '"SECRET_MARKER","CONFIG_MARKER","ORIGIN_MARKERS","PACK_KEEP","LAUNCHER","RUNTIME_UID","RUNTIME_GID"]; '
         'print(json.dumps({k: os.environ.get(k, "") for k in keys}))\''
     )
-    _ = script
     proc = _run(["bash", "-c", keys_export, "_", conf_path])
     if proc.returncode != 0:
         raise RuntimeError(f"读取 pack.conf 失败: {(proc.stderr or proc.stdout).strip()}")
@@ -937,10 +942,28 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
         return _print_and_summarize(results)
 
     host_out = None
+    stop_host_out = None
     save_tar = None
     spec_tmp_path = None
     cleanup_errors: List[str] = []
     run_log_text = ""
+
+    def _required_check_names() -> List[str]:
+        if mode == "partitioned":
+            req = ["bundle_verify", "runtime_view_inventory", "layer_scan_markers", "stop_signal", "runtime_leak_scan"]
+        else:
+            req = ["origin_metadata", "layer_scan_markers", "stop_signal", "runtime_leak_scan"]
+        if profile == "serve":
+            req.extend(["healthcheck"])
+        else:
+            req.extend(["train_exit", "checkpoint"])
+        return req
+
+    def _finalize() -> int:
+        cov = check_required_coverage(results, _required_check_names())
+        if cov is not None:
+            results.append(cov)
+        return _print_and_summarize(results)
 
     try:
         if mode == "partitioned":
@@ -968,6 +991,21 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
             else:
                 listing = [ln.strip() for ln in list_proc.stdout.splitlines() if ln.strip()]
                 results.extend(_check_listing_rules(listing, exp.get("protected", []), exp.get("policy", []), cfg.get("PACK_KEEP", ""), is_runtime_only=True))
+                if exp:
+                    import manifest as _manifest_mod
+                    rel_files = [p[len("/app/"):] if p.startswith("/app/") else p.lstrip("/") for p in listing]
+                    view_errs = _manifest_mod.verify_view_inventory(exp, "runtime", rel_files)
+                    results.append(CheckResult(
+                        "runtime_view_inventory", image_ref, True,
+                        "FAIL" if view_errs else "PASS",
+                        "; ".join(view_errs) if view_errs else "Runtime 视角清单核对通过",
+                    ))
+                else:
+                    results.append(CheckResult(
+                        "runtime_view_inventory", image_ref, (verify_strict == "on"),
+                        "ERROR" if verify_strict == "on" else "SKIP",
+                        "缺少构建方私有 expected 清单（KILN_EXPECTED_MANIFEST），无法完成独立视图核对",
+                    ))
             scan_res, _ = scan_image_archive(os.path.join(delivery_dir, "runtime.tar"), secret_markers=secret_markers, control_marker="[kiln] app=")
             results.extend(scan_res)
             # 检查配套包和 manifest 中无策略明文标记
@@ -990,6 +1028,8 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                 results.append(CheckResult("resolve_image", image_ref, True, "ERROR", f"无法解析镜像 ID: {image_ref}"))
                 return _print_and_summarize(results)
             image_ref = id_proc.stdout.strip()
+            exp_path = os.environ.get("KILN_EXPECTED_MANIFEST", "")
+            exp = json.loads(open(exp_path, encoding="utf-8").read()) if exp_path and os.path.isfile(exp_path) else {}
             list_proc = _run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", image_ref, "-c", "find /app -type f | sort"])
             prot_proc = _run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", image_ref, "-c", "cat /app/.kiln/protected.list 2>/dev/null"])
             if list_proc.returncode != 0 or prot_proc.returncode != 0:
@@ -1001,6 +1041,15 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                     results.append(CheckResult("protected_list", image_ref, True, "FAIL", "镜像缺少 /app/.kiln/protected.list"))
                 else:
                     results.extend(_check_listing_rules(listing, prot_list, [], cfg.get("PACK_KEEP", ""), is_runtime_only=False))
+                if exp:
+                    import manifest as _manifest_mod
+                    rel_files = [p[len("/app/"):] if p.startswith("/app/") else p.lstrip("/") for p in listing]
+                    view_errs = _manifest_mod.verify_view_inventory(exp, "assembled", rel_files)
+                    results.append(CheckResult(
+                        "monolithic_view_inventory", image_ref, True,
+                        "FAIL" if view_errs else "PASS",
+                        "; ".join(view_errs) if view_errs else "单镜像视图清单核对通过",
+                    ))
             results.append(_check_origin_metadata(image_ref, cfg.get("ORIGIN_MARKERS", "")))
             fd, save_tar = tempfile.mkstemp(prefix="kiln-save-", suffix=".tar")
             os.close(fd)
@@ -1027,7 +1076,8 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                     image_ref, uid, gid, out_dir, docker_extra, env_kv, verify_start_cmd,
                 ))
 
-        def _build_start_cmd(target_cname: str, target_inst: str) -> List[str]:
+        def _build_start_cmd(target_cname: str, target_inst: str, train_out_dir: Optional[str] = None) -> List[str]:
+            mount_out = train_out_dir or host_out
             if mode == "partitioned":
                 cmd = [
                     sys.executable, os.path.join(engine_dir, "kiln_cli.py"), "start", delivery_dir,
@@ -1048,7 +1098,7 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                 else:
                     if verify_start_cmd:
                         cmd.extend(["-e", f"KILN_VERIFY_START_CMD={verify_start_cmd}"])
-                    cmd.extend(["-v", f"{host_out}:{out_dir}"])
+                    cmd.extend(["-v", f"{mount_out}:{out_dir}"])
                 for kv in env_kv:
                     cmd.extend(["-e", kv])
                 return cmd
@@ -1064,7 +1114,7 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
             else:
                 if verify_start_cmd:
                     cmd.extend(["-e", f"KILN_VERIFY_START_CMD={verify_start_cmd}"])
-                cmd.extend(["-v", f"{host_out}:{out_dir}"])
+                cmd.extend(["-v", f"{mount_out}:{out_dir}"])
             cmd.append(image_ref)
             return cmd
 
@@ -1075,7 +1125,7 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
             with os.fdopen(fd_s, "w", encoding="utf-8") as sf:
                 json.dump(asdict(parsed_spec), sf)
 
-        sproc = _run(_build_start_cmd(cname, instance_id))
+        sproc = _run(_build_start_cmd(cname, instance_id, train_out_dir=host_out))
         if sproc.returncode != 0:
             results.append(CheckResult("container_start", cname, True, "ERROR", f"启动失败: {(sproc.stderr or sproc.stdout).strip()}"))
             return _print_and_summarize(results)
@@ -1129,11 +1179,26 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                     st = "FAIL" if verify_strict == "on" else "SKIP"
                     results.append(CheckResult("verify_cmd", cname, (verify_strict == "on"), st, "未提供有效 VERIFY_CMD（严格模式拒绝空操作）"))
                 else:
-                    port_out = _run(["docker", "port", cname, f"{cfg.get('EXPOSE_PORT') or '8000'}/tcp"]).stdout.strip()
-                    actual_port = port_out.splitlines()[0].rsplit(":", 1)[-1] if port_out else ""
-                    v_env = dict(os.environ, VERIFY_BASE_URL=f"http://127.0.0.1:{actual_port}", VERIFY_CONTAINER=cname, VERSION=cfg["VERSION"], PROJECT_DIR=project_dir)
-                    vp = _run(["bash", "-euo", "pipefail", "-c", cfg["VERIFY_CMD"]], env=v_env, timeout=60)
-                    results.append(CheckResult("verify_cmd", cname, True, "PASS" if vp.returncode == 0 else "FAIL", "接口探针通过" if vp.returncode == 0 else f"接口探针失败（码 {vp.returncode}）"))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        results.append(CheckResult("verify_cmd", cname, True, "FAIL", f"共享验收截止时间已耗尽（>{run_timeout}s），跳过接口探针"))
+                    else:
+                        port_proc = _run(["docker", "port", cname, f"{cfg.get('EXPOSE_PORT') or '8000'}/tcp"])
+                        port_out = (port_proc.stdout or "").strip()
+                        actual_port = port_out.splitlines()[0].rsplit(":", 1)[-1].strip() if port_out else ""
+                        if port_proc.returncode != 0 or not actual_port.isdigit() or not (1 <= int(actual_port) <= 65535):
+                            results.append(CheckResult("verify_cmd", cname, True, "ERROR", f"无法查询有效映射端口（rc={port_proc.returncode}, out={port_out!r}）"))
+                        else:
+                            v_env = dict(os.environ, VERIFY_BASE_URL=f"http://127.0.0.1:{actual_port}", VERIFY_CONTAINER=cname, VERSION=cfg["VERSION"], PROJECT_DIR=project_dir)
+                            probe_timeout = max(1, int(math.ceil(remaining)))
+                            try:
+                                vp = _run(["bash", "-euo", "pipefail", "-c", cfg["VERIFY_CMD"]], env=v_env, timeout=probe_timeout)
+                                if time.monotonic() >= deadline:
+                                    results.append(CheckResult("verify_cmd", cname, True, "FAIL", f"接口探针超过共享截止时间（>{run_timeout}s）"))
+                                else:
+                                    results.append(CheckResult("verify_cmd", cname, True, "PASS" if vp.returncode == 0 else "FAIL", "接口探针通过" if vp.returncode == 0 else f"接口探针失败（码 {vp.returncode}）"))
+                            except subprocess.TimeoutExpired:
+                                results.append(CheckResult("verify_cmd", cname, True, "FAIL", f"接口探针超时（剩余预算 {probe_timeout}s）"))
             insp_sr = _run(["docker", "inspect", "-f", "{{.State.Running}}", cname])
             if insp_sr.returncode != 0:
                 results.append(CheckResult("stop_signal", cname, True, "ERROR", f"停止演练前 docker inspect 失败（rc={insp_sr.returncode}）"))
@@ -1170,11 +1235,13 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                 time.sleep(1)
             ip = _run(["docker", "inspect", "-f", "{{.State.ExitCode}}\t{{.State.Running}}\t{{.State.OOMKilled}}", cname])
             ec, is_run, oom, perr = _parse_exit_state(ip)
+            train_exit_ok = False
             if perr:
                 results.append(CheckResult("train_exit", cname, True, "ERROR", perr))
             elif timed_out or is_run:
                 results.append(CheckResult("train_exit", cname, True, "FAIL", f"训练作业超时或仍在运行（ExitCode={ec}, Running={is_run}）"))
             elif ec == "0" and not oom:
+                train_exit_ok = True
                 results.append(CheckResult("train_exit", cname, True, "PASS", "训练作业正常退出（码 0）"))
             else:
                 results.append(CheckResult("train_exit", cname, True, "FAIL", f"训练作业异常退出（ExitCode={ec}, OOMKilled={oom}）"))
@@ -1184,23 +1251,37 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                 run_log_text = ""
             else:
                 run_log_text = (lproc.stdout or "") + (lproc.stderr or "")
-            results.append(validate_checkpoints(host_out, cfg.get("CKPT_GLOB") or "*.pt"))
+            ckpt_res = validate_checkpoints(host_out, cfg.get("CKPT_GLOB") or "*.pt")
+            results.append(ckpt_res)
+            loss_ok = False
+            log_ok = False
+            leak_ok = False
             if lproc.returncode == 0:
-                results.append(evaluate_losses(run_log_text, loss_tag=cfg.get("LOSS_TAG") or "loss=", enabled=(cfg.get("VERIFY_LOSS") != "off")))
-                results.append(check_log_contains(run_log_text, cfg.get("VERIFY_LOG_CONTAINS") or ""))
-                results.append(scan_logs_and_checkpoints_for_leaks(run_log_text, host_out, secret_markers))
-            # T10: 主作业超时或仍在运行时，先 stop/rm 回收主作业，绝不并发启动第二个 -stop 业务作业
+                loss_res = evaluate_losses(run_log_text, loss_tag=cfg.get("LOSS_TAG") or "loss=", enabled=(cfg.get("VERIFY_LOSS") != "off"))
+                log_res = check_log_contains(run_log_text, cfg.get("VERIFY_LOG_CONTAINS") or "")
+                leak_res = scan_logs_and_checkpoints_for_leaks(run_log_text, host_out, secret_markers)
+                results.extend([loss_res, log_res, leak_res])
+                loss_ok = (loss_res.status in ("PASS", "SKIP"))
+                log_ok = (log_res.status in ("PASS", "SKIP"))
+                leak_ok = (leak_res.status in ("PASS", "SKIP"))
+            main_train_ok = train_exit_ok and (lproc.returncode == 0) and (ckpt_res.status == "PASS") and loss_ok and log_ok and leak_ok
+            # 仅在主作业具备完整成功证据后，才用独立产物目录启动第二个 -stop 业务实例
             if timed_out or is_run:
-                _run(["docker", "stop", "-t", str(stop_timeout), cname])
-                _run(["docker", "rm", "-fv", cname])
+                _run(["docker", "stop", "-t", str(stop_timeout), cname], timeout=stop_timeout + 15)
+                _run(["docker", "rm", "-fv", cname], timeout=stop_timeout + 15)
                 results.append(CheckResult(
                     "stop_signal", cfg.get("LAUNCHER") or "single", True, "FAIL",
                     "主训练作业超时仍在运行，已先停止/清理主容器并跳过二次停止演练",
                 ))
+            elif not main_train_ok:
+                results.append(CheckResult(
+                    "stop_signal", cfg.get("LAUNCHER") or "single", True, "SKIP",
+                    "主训练作业未通过完整成功证据检查，跳过二次停止演练",
+                ))
             else:
-                # 训练作业 stop / SIGTERM 信号演练
+                stop_host_out = _prepare_train_output_dir(uid, gid)
                 stop_started = True
-                sd_start = _run(_build_start_cmd(stop_cname, stop_instance_id))
+                sd_start = _run(_build_start_cmd(stop_cname, stop_instance_id, train_out_dir=stop_host_out))
                 if sd_start.returncode == 0:
                     time.sleep(2)
                     sd_insp = _run(["docker", "inspect", "-f", "{{.State.Running}}", stop_cname])
@@ -1210,7 +1291,7 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                             f"停止演练 docker inspect 失败（rc={sd_insp.returncode}）",
                         ))
                     elif sd_insp.stdout.strip() == "true":
-                        sp = _run(["docker", "stop", "-t", str(stop_timeout), stop_cname])
+                        sp = _run(["docker", "stop", "-t", str(stop_timeout), stop_cname], timeout=stop_timeout + 15)
                         sip = _run(["docker", "inspect", "-f", "{{.State.ExitCode}}\t{{.State.Running}}\t{{.State.OOMKilled}}", stop_cname])
                         sec, sis_run, soom, sperr = _parse_exit_state(sip)
                         if sperr:
@@ -1233,30 +1314,45 @@ def run_verify(mode: str, project_dir: str, delivery_dir: Optional[str] = None) 
                 else:
                     results.append(CheckResult("stop_signal", stop_cname, True, "ERROR", f"停止演练容器启动失败: {(sd_start.stderr or sd_start.stdout).strip()}"))
     finally:
+        cleanup_budget = int(cfg.get("VERIFY_STOP_TIMEOUT") or 30) + 15
         if mode == "partitioned":
             for cn, iid in ((cname, instance_id), (stop_cname, stop_instance_id)):
                 if cn == stop_cname and not (profile == "train" and locals().get("stop_started", False)):
                     continue
-                cp = _run([sys.executable, os.path.join(engine_dir, "kiln_cli.py"), "stop", "--name", cn, "--instance-id", iid, "--base-dir", base_dir, "--timeout", str(cfg.get("VERIFY_STOP_TIMEOUT") or 30)])
-                if cp.returncode != 0:
-                    cleanup_errors.append(f"清理容器/实例失败 ({cn}): {(cp.stderr or cp.stdout).strip()}")
+                try:
+                    cp = _run(
+                        [sys.executable, os.path.join(engine_dir, "kiln_cli.py"), "stop", "--name", cn, "--instance-id", iid, "--base-dir", base_dir, "--timeout", str(cfg.get("VERIFY_STOP_TIMEOUT") or 30)],
+                        timeout=cleanup_budget,
+                    )
+                    if cp.returncode != 0:
+                        cleanup_errors.append(f"清理容器/实例失败 ({cn}): {(cp.stderr or cp.stdout).strip()}")
+                except subprocess.TimeoutExpired:
+                    cleanup_errors.append(f"清理容器/实例超时 ({cn}, >{cleanup_budget}s)")
         else:
-            rm1 = _run(["docker", "rm", "-fv", cname])
-            if rm1.returncode != 0:
-                cleanup_errors.append(f"清理容器失败 ({cname}, rc={rm1.returncode})")
+            try:
+                rm1 = _run(["docker", "rm", "-fv", cname], timeout=cleanup_budget)
+                if rm1.returncode != 0:
+                    cleanup_errors.append(f"清理容器失败 ({cname}, rc={rm1.returncode})")
+            except subprocess.TimeoutExpired:
+                cleanup_errors.append(f"清理容器超时 ({cname}, >{cleanup_budget}s)")
             if profile == "train" and locals().get("stop_started", False):
-                rm2 = _run(["docker", "rm", "-fv", stop_cname])
-                if rm2.returncode != 0:
-                    cleanup_errors.append(f"清理容器失败 ({stop_cname}, rc={rm2.returncode})")
+                try:
+                    rm2 = _run(["docker", "rm", "-fv", stop_cname], timeout=cleanup_budget)
+                    if rm2.returncode != 0:
+                        cleanup_errors.append(f"清理容器失败 ({stop_cname}, rc={rm2.returncode})")
+                except subprocess.TimeoutExpired:
+                    cleanup_errors.append(f"清理容器超时 ({stop_cname}, >{cleanup_budget}s)")
         if save_tar and os.path.exists(save_tar):
             os.unlink(save_tar)
         if spec_tmp_path and os.path.exists(spec_tmp_path):
             os.unlink(spec_tmp_path)
         if host_out and os.path.isdir(host_out):
             shutil.rmtree(host_out, ignore_errors=True)
+        if stop_host_out and os.path.isdir(stop_host_out):
+            shutil.rmtree(stop_host_out, ignore_errors=True)
     if cleanup_errors:
         results.append(CheckResult("cleanup", cname, True, "ERROR", "; ".join(cleanup_errors)))
-    return _print_and_summarize(results)
+    return _finalize()
 
 
 def _cmd_loss(args):
