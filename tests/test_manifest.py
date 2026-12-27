@@ -164,6 +164,10 @@ class TestManifestSelection(unittest.TestCase):
                 "app/a.py": "app/a.cpython-311-x86_64-linux-gnu.so",
                 "app/b.py": "app/b.cpython-311-x86_64-linux-gnu.so",
             },
+            "artifacts": {
+                "app/a.cpython-311-x86_64-linux-gnu.so": {"source": "app/a.py", "size": 12, "sha256": "a" * 64},
+                "app/b.cpython-311-x86_64-linux-gnu.so": {"source": "app/b.py", "size": 12, "sha256": "b" * 64},
+            },
         }
         self.assertEqual(manifest.verify_compiler_output(expected, good_actual, suffixes, soabi), [])
 

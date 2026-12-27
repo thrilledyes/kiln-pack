@@ -97,8 +97,100 @@ def validate_output_dir(output_dir, src_abs=None, extra_forbidden=()):
     return norm
 
 
+DELIVERY_MARKER_NAME = ".kiln-delivery"
+DELIVERY_MARKER_PREFIX = "kiln.delivery.v1"
+
+
+def _has_valid_delivery_marker(dir_path):
+    marker = os.path.join(dir_path, DELIVERY_MARKER_NAME)
+    if not os.path.isfile(marker) or os.path.islink(marker):
+        return False
+    try:
+        content = Path(marker).read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return content.startswith(DELIVERY_MARKER_PREFIX)
+
+
+def _is_managed_delivery_symlink(norm):
+    """仅当 symlink 目标严格位于相邻受管 .{name}.releases/ 内且含合法 .kiln-delivery 标记时视为受管链接。"""
+    if not os.path.islink(norm):
+        return False
+    parent = os.path.dirname(norm)
+    name = os.path.basename(norm)
+    releases_root = os.path.realpath(os.path.join(parent, f".{name}.releases"))
+    raw_target = os.readlink(norm)
+    resolved = os.path.realpath(os.path.join(parent, raw_target) if not os.path.isabs(raw_target) else raw_target)
+    if not resolved.startswith(releases_root + os.sep):
+        return False
+    if not os.path.isdir(resolved):
+        return False
+    return _has_valid_delivery_marker(resolved)
+
+
+def get_delivery_generation(delivery_dir):
+    """返回交付入口当前代次标识；不存在时返回 'ABSENT'。"""
+    norm = os.path.normpath(delivery_dir)
+    if os.path.islink(norm):
+        if not _is_managed_delivery_symlink(norm):
+            raise ManifestError(f"DELIVERY_DIR 是未受管的符号链接，拒绝认领: {norm}")
+        parent = os.path.dirname(norm)
+        raw_target = os.readlink(norm)
+        resolved = os.path.realpath(os.path.join(parent, raw_target) if not os.path.isabs(raw_target) else raw_target)
+        return f"symlink:{os.path.basename(resolved)}"
+    if not os.path.exists(norm):
+        return "ABSENT"
+    if not os.path.isdir(norm):
+        raise ManifestError(f"DELIVERY_DIR 已存在但不是目录: {norm}")
+    entries = os.listdir(norm)
+    if not entries:
+        return "EMPTY"
+    if not _has_valid_delivery_marker(norm):
+        raise ManifestError(
+            f"DELIVERY_DIR ({norm}) 非空且不是受管的 kiln 交付目录（缺少有效 {DELIVERY_MARKER_NAME}），拒绝认领或覆盖"
+        )
+    mf_path = os.path.join(norm, "manifest.json")
+    digest = sha256_file(mf_path) if os.path.isfile(mf_path) and not os.path.islink(mf_path) else "no-manifest"
+    return f"legacy:{digest}"
+
+
+def is_managed_publish_entry(full_path, name, delivery_name="delivery"):
+    """精确识别受管发布状态条目（不泛化忽略所有隐藏文件）。"""
+    if name == f".{delivery_name}.kiln-publish.lock":
+        try:
+            st = os.lstat(full_path)
+            return stat.S_ISREG(st.st_mode)
+        except OSError:
+            return False
+    if name == f".{delivery_name}.releases":
+        try:
+            st = os.lstat(full_path)
+            if not stat.S_ISDIR(st.st_mode):
+                return False
+            children = os.listdir(full_path)
+            if not children:
+                return True
+            return all(
+                (c.startswith("gen-") or c.startswith(f".{delivery_name}.commit-"))
+                and os.path.isdir(os.path.join(full_path, c))
+                and not os.path.islink(os.path.join(full_path, c))
+                for c in children
+            )
+        except OSError:
+            return False
+    if name.startswith(f".{delivery_name}.prev-"):
+        return (
+            os.path.isdir(full_path)
+            and not os.path.islink(full_path)
+            and _has_valid_delivery_marker(full_path)
+        )
+    if name.startswith(f".{delivery_name}.commit-") or name.startswith(f".{delivery_name}.link-"):
+        return True
+    return False
+
+
 def validate_delivery_dir(delivery_dir, src_abs=None, project_root=None, allow_existing_managed=True):
-    """校验 DELIVERY_DIR 安全性（P0-5）：禁止盲删，拒绝根目录/项目根及其祖先/符号链接/非空未纳管目录。"""
+    """校验 DELIVERY_DIR 安全性（P0-5 / P07）：禁止盲删，拒绝根目录/项目根及其祖先/未受管符号链接/仅含 manifest.json 的普通目录。"""
     if not delivery_dir or not delivery_dir.startswith("/") or "\x00" in delivery_dir:
         raise ManifestError(f"DELIVERY_DIR 必须是绝对路径: {delivery_dir!r}")
     norm = os.path.normpath(delivery_dir)
@@ -115,16 +207,18 @@ def validate_delivery_dir(delivery_dir, src_abs=None, project_root=None, allow_e
         if norm == t or t.startswith(norm + "/"):
             raise ManifestError(f"DELIVERY_DIR ({norm}) 不能是受保护目录或其祖先 ({t})")
     if os.path.islink(norm):
-        raise ManifestError(f"DELIVERY_DIR 不能是符号链接: {norm}")
+        if allow_existing_managed and _is_managed_delivery_symlink(norm):
+            return norm
+        raise ManifestError(f"DELIVERY_DIR 不能是未受管的符号链接: {norm}")
     if os.path.exists(norm):
         if not os.path.isdir(norm):
             raise ManifestError(f"DELIVERY_DIR 已存在但不是目录: {norm}")
         entries = os.listdir(norm)
         if entries:
-            is_managed = ("manifest.json" in entries) or (".kiln-delivery" in entries)
+            is_managed = _has_valid_delivery_marker(norm)
             if not allow_existing_managed or not is_managed:
                 raise ManifestError(
-                    f"DELIVERY_DIR ({norm}) 非空且不是受管的 kiln 交付目录（缺少 manifest.json/.kiln-delivery），拒绝覆盖或删除"
+                    f"DELIVERY_DIR ({norm}) 非空且不是受管的 kiln 交付目录（缺少有效 {DELIVERY_MARKER_NAME}），拒绝覆盖或删除"
                 )
     return norm
 
@@ -279,11 +373,22 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def scan_source_tree(root_abs, ignore_dirs=(".git", "delivery")):
+def scan_source_tree(root_abs, ignore_dirs=(".git", "delivery"), delivery_name="delivery", delivery_dir=None):
     """安全扫描源树，拒绝符号链接（含目录符号链接）和特殊文件，检测规范化冲突。"""
     root_abs = os.path.abspath(root_abs)
     if not os.path.isdir(root_abs) or os.path.islink(root_abs):
         raise ManifestError(f"SRC_DIR 不是合法普通目录: {root_abs}")
+    managed_rel_dir = ""
+    managed_names = {delivery_name}
+    if delivery_dir:
+        d_norm = os.path.normpath(os.path.abspath(delivery_dir))
+        if d_norm.startswith(root_abs + os.sep):
+            d_rel = os.path.relpath(d_norm, root_abs).replace(os.sep, "/")
+            if "/" in d_rel:
+                managed_rel_dir, d_base = d_rel.rsplit("/", 1)
+            else:
+                managed_rel_dir, d_base = "", d_rel
+            managed_names.add(d_base)
     files = {}
     folded_seen = {}
 
@@ -296,6 +401,14 @@ def scan_source_tree(root_abs, ignore_dirs=(".git", "delivery")):
             name = entry.name
             rel = f"{rel_dir}/{name}" if rel_dir else name
             if rel_dir == "" and name in ignore_dirs:
+                continue
+            if rel_dir == managed_rel_dir and name in managed_names:
+                continue
+            if rel_dir == "" and is_managed_publish_entry(entry.path, name, delivery_name="delivery"):
+                continue
+            if rel_dir == managed_rel_dir and any(
+                is_managed_publish_entry(entry.path, name, delivery_name=mn) for mn in managed_names
+            ):
                 continue
             st = os.lstat(entry.path)
             if stat.S_ISLNK(st.st_mode):
@@ -380,6 +493,7 @@ def build_expected_manifest(
     profile="serve",
     strict_partition=True,
     allow_symlinks=False,
+    delivery_dir=None,
 ):
     """生成构建前唯一的 expected 清单。"""
     if delivery_mode not in ("monolithic", "partitioned"):
@@ -403,7 +517,7 @@ def build_expected_manifest(
     for pat in exclude_pats:
         validate_glob_pattern(pat, "EXCLUDE_GLOBS", allow_globstar=True)
 
-    all_files = scan_source_tree(src_abs)
+    all_files = scan_source_tree(src_abs, delivery_dir=delivery_dir)
     keep_list = _validate_pack_keep(all_files, parse_pattern_list(pack_keep))
     keep_set = set(keep_list)
 
@@ -597,6 +711,8 @@ def verify_compiler_output(expected, actual, extension_suffixes=None, soabi=None
         errors.append(f"编译器多报未预期文件: {extra}")
 
     seen_outputs = set()
+    if exp_prot and artifacts is None:
+        errors.append("缺少编译产物证据字段 artifacts")
     for rel_py in sorted(exp_prot):
         outs = mapping.get(rel_py)
         if outs is None:
@@ -620,14 +736,16 @@ def verify_compiler_output(expected, actual, extension_suffixes=None, soabi=None
             else:
                 if rec.get("source") and normalize_rel_path(rec["source"]) != rel_py:
                     errors.append(f"编译产物来源不匹配: {rel_so} 记录为 {rec.get('source')}，预期 {rel_py}")
-                if extract_dir:
+                if rec.get("size") is None or rec.get("sha256") is None or not str(rec.get("sha256")):
+                    errors.append(f"编译产物摘要记录缺少 size 或 sha256: {rel_so}")
+                elif extract_dir:
                     disk_path = os.path.join(extract_dir, rel_so)
                     if not os.path.isfile(disk_path) or os.path.islink(disk_path):
                         errors.append(f"编译产物缺失或非普通文件: {rel_so}")
                     else:
-                        if rec.get("size") is not None and os.path.getsize(disk_path) != int(rec["size"]):
+                        if os.path.getsize(disk_path) != int(rec["size"]):
                             errors.append(f"编译产物大小与摘要记录不符: {rel_so}")
-                        if rec.get("sha256") and sha256_file(disk_path) != rec["sha256"]:
+                        if sha256_file(disk_path) != rec["sha256"]:
                             errors.append(f"编译产物 SHA-256 与摘要记录不符: {rel_so}")
 
     return errors
@@ -774,6 +892,7 @@ def _cmd_build(args):
         version=req.get("version", ""),
         profile=req.get("profile", "serve"),
         strict_partition=bool(req.get("strict_partition", True)),
+        delivery_dir=req.get("delivery_dir"),
     )
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -791,8 +910,48 @@ def _cmd_validate_delivery_dir(args):
     return 0
 
 
-def commit_delivery_dir(candidate_dir, delivery_dir, src_abs=None, project_root=None):
-    """带目标锁、同文件系统候选与防嵌套检查的安全交付目录提交（P07 / P08）。"""
+def _cmd_current_generation(args):
+    print(get_delivery_generation(args.delivery_dir))
+    return 0
+
+
+def _copy_release_files(cand_src, target_dir):
+    import shutil
+
+    for fn in ("runtime.tar", "core.kpkg", "manifest.json", "policy.kpkg"):
+        src_f = cand_src / fn
+        if src_f.is_file():
+            dst_f = target_dir / fn
+            shutil.copy2(src_f, dst_f)
+            with open(dst_f, "rb") as df:
+                os.fsync(df.fileno())
+    marker = target_dir / DELIVERY_MARKER_NAME
+    with open(marker, "w", encoding="utf-8") as mf:
+        mf.write(DELIVERY_MARKER_PREFIX + "\n")
+        mf.flush()
+        os.fsync(mf.fileno())
+
+
+def _fsync_dir(dir_path):
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def commit_delivery_dir(
+    candidate_dir,
+    delivery_dir,
+    src_abs=None,
+    project_root=None,
+    expected_generation=None,
+    migrate_legacy=False,
+):
+    """不可变版本目录 + 单次原子切换受管入口 + 代次乐观并发检查（P07 / P08）。"""
     import fcntl
     import shutil
     import tempfile
@@ -813,64 +972,62 @@ def commit_delivery_dir(candidate_dir, delivery_dir, src_abs=None, project_root=
     with open(lock_path, "a+", encoding="utf-8") as lock_f:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
         try:
-            # 受管符号链接指针：原子 rename 替换指针，绝不出现交付目录空窗
-            if os.path.islink(norm):
-                target = os.readlink(norm)
-                releases_root = parent / f".{name}.releases"
-                releases_root.mkdir(parents=True, exist_ok=True)
-                gen_name = f"gen-{time.time_ns()}-{os.getpid()}"
-                gen_dir = releases_root / gen_name
-                tmp_gen = Path(tempfile.mkdtemp(prefix=f".{name}.commit-", dir=str(releases_root)))
-                try:
-                    for fn in ("runtime.tar", "core.kpkg", "manifest.json", "policy.kpkg"):
-                        src_f = cand_src / fn
-                        if src_f.is_file():
-                            shutil.copy2(src_f, tmp_gen / fn)
-                    (tmp_gen / ".kiln-delivery").write_text("kiln.delivery.v1\n", encoding="utf-8")
-                    os.rename(tmp_gen, gen_dir)
-                except BaseException:
-                    shutil.rmtree(tmp_gen, ignore_errors=True)
-                    raise
-                tmp_link = parent / f".{name}.link-{os.getpid()}-{time.time_ns()}"
-                try:
-                    os.symlink(os.path.relpath(gen_dir, parent), tmp_link)
-                    os.replace(tmp_link, norm)
-                except BaseException:
-                    if os.path.lexists(tmp_link):
-                        os.unlink(tmp_link)
-                    raise
-                _ = target
-                return norm
-
             validate_delivery_dir(norm, src_abs=src_abs, project_root=project_root)
-            commit_tmp = Path(tempfile.mkdtemp(prefix=f".{name}.commit-", dir=str(parent)))
-            try:
-                for fn in ("runtime.tar", "core.kpkg", "manifest.json", "policy.kpkg"):
-                    src_f = cand_src / fn
-                    if src_f.is_file():
-                        shutil.copy2(src_f, commit_tmp / fn)
-                (commit_tmp / ".kiln-delivery").write_text("kiln.delivery.v1\n", encoding="utf-8")
+            current_gen = get_delivery_generation(norm)
+            if expected_generation is not None and current_gen != expected_generation:
+                raise ManifestError(
+                    f"目标交付目录代次已变化（预期 {expected_generation}，实际 {current_gen}），"
+                    "检测到并发覆盖冲突，请重新构建",
+                    exit_code=1,
+                )
 
-                if os.path.isdir(norm):
+            if os.path.exists(norm) and not os.path.islink(norm) and os.path.isdir(norm):
+                entries = os.listdir(norm)
+                if entries and not migrate_legacy:
+                    raise ManifestError(
+                        f"DELIVERY_DIR ({norm}) 是旧版实体目录，无法在不移走原件的情况下原子切换为受管版本链接；"
+                        "请显式传入 --migrate-legacy 迁移（原目录会保留为 .prev-*）",
+                        exit_code=2,
+                    )
+
+            releases_root = parent / f".{name}.releases"
+            releases_root.mkdir(parents=True, exist_ok=True)
+            gen_name = f"gen-{time.time_ns()}-{os.getpid()}"
+            gen_dir = releases_root / gen_name
+            tmp_gen = Path(tempfile.mkdtemp(prefix=f".{name}.commit-", dir=str(releases_root)))
+            try:
+                _copy_release_files(cand_src, tmp_gen)
+                _fsync_dir(tmp_gen)
+                os.rename(tmp_gen, gen_dir)
+                _fsync_dir(releases_root)
+            except BaseException:
+                shutil.rmtree(tmp_gen, ignore_errors=True)
+                raise
+
+            tmp_link = parent / f".{name}.link-{os.getpid()}-{time.time_ns()}"
+            try:
+                os.symlink(os.path.relpath(gen_dir, parent), tmp_link)
+                if os.path.islink(norm) or not os.path.exists(norm):
+                    os.replace(tmp_link, norm)
+                elif os.path.isdir(norm):
                     entries = os.listdir(norm)
                     if not entries:
                         os.rmdir(norm)
-                        os.rename(commit_tmp, norm)
+                        os.replace(tmp_link, norm)
                     else:
-                        # 现有目录为受管实体目录：在锁内切换并保留 prev 供回滚，绝不嵌套或盲删
+                        # 仅在显式 migrate_legacy=True 时执行旧实体目录迁移，并保留原件
                         old_dir = parent / f".{name}.prev-{os.getpid()}-{time.time_ns()}"
                         os.rename(norm, old_dir)
                         try:
-                            os.rename(commit_tmp, norm)
+                            os.replace(tmp_link, norm)
                         except BaseException:
                             os.rename(old_dir, norm)
                             raise
-                else:
-                    os.rename(commit_tmp, norm)
+                _fsync_dir(parent)
                 return norm
             except BaseException:
-                if commit_tmp.exists():
-                    shutil.rmtree(commit_tmp, ignore_errors=True)
+                if os.path.lexists(tmp_link):
+                    os.unlink(tmp_link)
                 raise
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
@@ -882,6 +1039,8 @@ def _cmd_commit_delivery(args):
         args.delivery_dir,
         src_abs=args.src_abs,
         project_root=args.project_root,
+        expected_generation=args.expected_generation,
+        migrate_legacy=bool(args.migrate_legacy),
     )
     return 0
 
@@ -918,11 +1077,17 @@ def main(argv=None):
     p_del.add_argument("--project-root", default=None)
     p_del.set_defaults(func=_cmd_validate_delivery_dir)
 
-    p_cd = sub.add_parser("commit-delivery", help="带锁且防嵌套地提交候选交付目录")
+    p_gen = sub.add_parser("current-generation", help="获取交付目录当前代次标识")
+    p_gen.add_argument("--delivery-dir", required=True)
+    p_gen.set_defaults(func=_cmd_current_generation)
+
+    p_cd = sub.add_parser("commit-delivery", help="原子切换受管交付目录并校验代次并发冲突")
     p_cd.add_argument("--candidate", required=True)
     p_cd.add_argument("--delivery-dir", required=True)
     p_cd.add_argument("--src-abs", default=None)
     p_cd.add_argument("--project-root", default=None)
+    p_cd.add_argument("--expected-generation", default=None)
+    p_cd.add_argument("--migrate-legacy", action="store_true")
     p_cd.set_defaults(func=_cmd_commit_delivery)
 
     p_va = sub.add_parser("verify-actual", help="独立核对 expected 与 actual 编译清单")

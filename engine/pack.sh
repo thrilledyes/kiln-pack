@@ -235,11 +235,17 @@ trap cleanup EXIT
 
 MANIFEST_REQ="$(mktemp)"
 EXPECTED_MANIFEST="$(mktemp)"
+DELIVERY_DIR=""
+DELIVERY_GEN=""
+if [ "$DELIVERY_MODE" = partitioned ]; then
+  DELIVERY_DIR="${KILN_DELIVERY_DIR:-${PROJECT_DIR}/delivery}"
+  DELIVERY_GEN="$(python3 "${ENGINE_DIR}/manifest.py" current-generation --delivery-dir "$DELIVERY_DIR")"
+fi
 
-python3 - "$ENGINE_DIR" "$MANIFEST_REQ" "$SRC_ABS" "$APP_NAME" "$VERSION" "$PROFILE" "$DELIVERY_MODE" "$CONFIG_ENCRYPT" "$START_CMD" "$PROTECT_GLOBS" "$CONFIG_GLOBS" "$PUBLIC_GLOBS" "$PACK_KEEP" "$EXCLUDE_GLOBS" "$CONFIG_MATERIALIZE" <<'PYEOF'
+python3 - "$ENGINE_DIR" "$MANIFEST_REQ" "$SRC_ABS" "$APP_NAME" "$VERSION" "$PROFILE" "$DELIVERY_MODE" "$CONFIG_ENCRYPT" "$START_CMD" "$PROTECT_GLOBS" "$CONFIG_GLOBS" "$PUBLIC_GLOBS" "$PACK_KEEP" "$EXCLUDE_GLOBS" "$CONFIG_MATERIALIZE" "$DELIVERY_DIR" <<'PYEOF'
 import json, sys
 engine, out, src_abs, app_name, version, profile, delivery_mode, cfg_enc, start_cmd = sys.argv[1:10]
-protect, config, public, keep, exclude, mat = sys.argv[10:16]
+protect, config, public, keep, exclude, mat, delivery_dir = sys.argv[10:17]
 sys.path.insert(0, engine)
 from manifest import parse_pack_conf_globs
 payload = {
@@ -257,6 +263,7 @@ payload = {
     "exclude_globs": parse_pack_conf_globs(exclude, src_abs),
     "config_materialize": parse_pack_conf_globs(mat, src_abs),
     "strict_partition": (delivery_mode == "partitioned"),
+    "delivery_dir": delivery_dir or None,
 }
 with open(out, "w", encoding="utf-8") as f:
     json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -341,6 +348,44 @@ PYEOF
   fi
 fi
 
+PUBLISH_EXCLUDES=()
+while IFS= read -r rel; do
+  [ -n "$rel" ] && PUBLISH_EXCLUDES+=("--exclude=/${rel}" "--exclude=/${rel}/***")
+done < <(python3 - "$ENGINE_DIR" "$SRC_ABS" "$DELIVERY_DIR" <<'PYEOF'
+import os, sys
+engine, src_abs, delivery_dir = sys.argv[1:4]
+sys.path.insert(0, engine)
+from manifest import is_managed_publish_entry
+src_abs = os.path.abspath(src_abs)
+targets = [("", "delivery")]
+if delivery_dir:
+    d_norm = os.path.normpath(os.path.abspath(delivery_dir))
+    if d_norm.startswith(src_abs + os.sep):
+        d_rel = os.path.relpath(d_norm, src_abs).replace(os.sep, "/")
+        if "/" in d_rel:
+            targets.append(d_rel.rsplit("/", 1))
+        else:
+            targets.append(("", d_rel))
+seen = set()
+for rel_dir, d_name in targets:
+    cur = os.path.join(src_abs, rel_dir) if rel_dir else src_abs
+    if not os.path.isdir(cur):
+        continue
+    if d_name:
+        r = f"{rel_dir}/{d_name}" if rel_dir else d_name
+        if r not in seen:
+            seen.add(r)
+            print(r)
+    for name in os.listdir(cur):
+        full = os.path.join(cur, name)
+        if is_managed_publish_entry(full, name, delivery_name=d_name):
+            r = f"{rel_dir}/{name}" if rel_dir else name
+            if r not in seen:
+                seen.add(r)
+                print(r)
+PYEOF
+)
+
 rsync -a \
   ${KEEP_ARGS[@]+"${KEEP_ARGS[@]}"} \
   "${KILN_SENSITIVE_RSYNC_ARGS[@]}" \
@@ -356,6 +401,7 @@ rsync -a \
   --exclude='*.pyc' \
   --exclude='*.pyo' \
   --exclude='/pack.conf' \
+  ${PUBLISH_EXCLUDES[@]+"${PUBLISH_EXCLUDES[@]}"} \
   ${EXCLUDED_ARGS[@]+"${EXCLUDED_ARGS[@]}"} \
   ${PROTECTED_SO_EXCLUDES[@]+"${PROTECTED_SO_EXCLUDES[@]}"} \
   ${CONFIG_EXCLUDES[@]+"${CONFIG_EXCLUDES[@]}"} \
@@ -538,7 +584,22 @@ if [ "$DELIVERY_MODE" = partitioned ]; then
   fi
   echo
   echo "-- 3/3 验收分区交付候选"
+  VERIFY_CONF_JSON="$(python3 - "$APP_NAME" "$VERSION" "$PROFILE" "$DELIVERY_MODE" "$VERIFY_STRICT" "$EXPOSE_PORT" "${VERIFY_HOST_PORT:-}" "${VERIFY_TIMEOUT:-}" "${VERIFY_STOP_TIMEOUT:-}" "${HEALTHCHECK_CMD:-}" "${VERIFY_CMD:-}" "${VERIFY_START_CMD:-}" "${VERIFY_ENV:-}" "${VERIFY_DOCKER_ARGS:-}" "${VERIFY_LOG_CONTAINS:-}" "${VERIFY_LOSS:-}" "${LOSS_TAG:-}" "${CKPT_GLOB:-}" "$OUTPUT_DIR" "$CONFIG_ENCRYPT" "${SECRET_MARKER:-}" "${CONFIG_MARKER:-}" "${ORIGIN_MARKERS:-}" "${PACK_KEEP:-}" "$LAUNCHER" "$RUNTIME_UID" "$RUNTIME_GID" <<'PYEOF'
+import json, sys
+keys = [
+    "APP_NAME","VERSION","PROFILE","DELIVERY_MODE","VERIFY_STRICT","EXPOSE_PORT",
+    "VERIFY_HOST_PORT","VERIFY_TIMEOUT","VERIFY_STOP_TIMEOUT","HEALTHCHECK_CMD",
+    "VERIFY_CMD","VERIFY_START_CMD","VERIFY_ENV","VERIFY_DOCKER_ARGS",
+    "VERIFY_LOG_CONTAINS","VERIFY_LOSS","LOSS_TAG","CKPT_GLOB","OUTPUT_DIR",
+    "CONFIG_ENCRYPT","SECRET_MARKER","CONFIG_MARKER","ORIGIN_MARKERS","PACK_KEEP",
+    "LAUNCHER","RUNTIME_UID","RUNTIME_GID",
+]
+print(json.dumps(dict(zip(keys, sys.argv[1:]))))
+PYEOF
+)"
+
   VERIFY_RC=0
+  KILN_PACK_CONF_JSON="$VERIFY_CONF_JSON" \
   KILN_EXPECTED_MANIFEST="$EXPECTED_MANIFEST" \
   KILN_TRUSTED_PUBKEY="$KILN_TRUSTED_PUBKEY" \
   KILN_CORE_KEY_FILE="$CORE_KEY_FILE" \
@@ -550,7 +611,8 @@ if [ "$DELIVERY_MODE" = partitioned ]; then
       --candidate "$DELIVERY_TMP" \
       --delivery-dir "$DELIVERY_DIR" \
       --src-abs "$SRC_ABS" \
-      --project-root "$PROJECT_DIR" || VERIFY_RC=$?
+      --project-root "$PROJECT_DIR" \
+      --expected-generation "$DELIVERY_GEN" || VERIFY_RC=$?
     if [ "$VERIFY_RC" -eq 0 ]; then
       echo "== 完成 =="
       echo "交付目录: $DELIVERY_DIR"
@@ -606,7 +668,22 @@ fi
 
 echo
 echo "-- 3/3 验收固定候选 Image ID: ${CAND_ID}"
+VERIFY_CONF_JSON="$(python3 - "$APP_NAME" "$VERSION" "$PROFILE" "$DELIVERY_MODE" "$VERIFY_STRICT" "$EXPOSE_PORT" "${VERIFY_HOST_PORT:-}" "${VERIFY_TIMEOUT:-}" "${VERIFY_STOP_TIMEOUT:-}" "${HEALTHCHECK_CMD:-}" "${VERIFY_CMD:-}" "${VERIFY_START_CMD:-}" "${VERIFY_ENV:-}" "${VERIFY_DOCKER_ARGS:-}" "${VERIFY_LOG_CONTAINS:-}" "${VERIFY_LOSS:-}" "${LOSS_TAG:-}" "${CKPT_GLOB:-}" "$OUTPUT_DIR" "$CONFIG_ENCRYPT" "${SECRET_MARKER:-}" "${CONFIG_MARKER:-}" "${ORIGIN_MARKERS:-}" "${PACK_KEEP:-}" "$LAUNCHER" "$RUNTIME_UID" "$RUNTIME_GID" <<'PYEOF'
+import json, sys
+keys = [
+    "APP_NAME","VERSION","PROFILE","DELIVERY_MODE","VERIFY_STRICT","EXPOSE_PORT",
+    "VERIFY_HOST_PORT","VERIFY_TIMEOUT","VERIFY_STOP_TIMEOUT","HEALTHCHECK_CMD",
+    "VERIFY_CMD","VERIFY_START_CMD","VERIFY_ENV","VERIFY_DOCKER_ARGS",
+    "VERIFY_LOG_CONTAINS","VERIFY_LOSS","LOSS_TAG","CKPT_GLOB","OUTPUT_DIR",
+    "CONFIG_ENCRYPT","SECRET_MARKER","CONFIG_MARKER","ORIGIN_MARKERS","PACK_KEEP",
+    "LAUNCHER","RUNTIME_UID","RUNTIME_GID",
+]
+print(json.dumps(dict(zip(keys, sys.argv[1:]))))
+PYEOF
+)"
 VERIFY_RC=0
+KILN_PACK_CONF_JSON="$VERIFY_CONF_JSON" \
+KILN_EXPECTED_MANIFEST="$EXPECTED_MANIFEST" \
 KILN_VERIFY_IMAGE_ID="$CAND_ID" \
 KILN_VERIFY_STRICT="$VERIFY_STRICT" \
 bash "${PROFILE_DIR}/verify.sh" "$PROJECT_DIR" || VERIFY_RC=$?

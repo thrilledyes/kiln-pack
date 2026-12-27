@@ -138,8 +138,14 @@ class TestV41ManifestAndDeliveryDir(unittest.TestCase):
             (unmanaged / "important.txt").write_text("do not delete", encoding="utf-8")
             with self.assertRaises(mf.ManifestError):
                 mf.validate_delivery_dir(str(unmanaged), project_root=str(proj))
+            only_manifest = Path(td) / "only_manifest"
+            only_manifest.mkdir()
+            (only_manifest / "manifest.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(mf.ManifestError):
+                mf.validate_delivery_dir(str(only_manifest), project_root=str(proj))
             managed = Path(td) / "managed"
             managed.mkdir()
+            (managed / ".kiln-delivery").write_text("kiln.delivery.v1\n", encoding="utf-8")
             (managed / "manifest.json").write_text("{}", encoding="utf-8")
             self.assertEqual(
                 mf.validate_delivery_dir(str(managed), project_root=str(proj)),

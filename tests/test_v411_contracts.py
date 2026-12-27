@@ -28,6 +28,18 @@ def _make_bundle(d: Path, label: str) -> Path:
     return d
 
 
+def _p08_worker(cand, dest, root, gen, ready_file, go_file):
+    import time
+
+    Path(ready_file).write_text("ready", encoding="utf-8")
+    deadline = time.monotonic() + 6.0
+    while not Path(go_file).exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("barrier timed out")
+        time.sleep(0.01)
+    mf.commit_delivery_dir(cand, dest, src_abs=root, project_root=root, expected_generation=gen)
+
+
 class TestCommitDeliveryContracts(unittest.TestCase):
     def test_C07_single_publisher_commits_bundle(self):
         with tempfile.TemporaryDirectory() as td:
@@ -47,39 +59,66 @@ class TestCommitDeliveryContracts(unittest.TestCase):
             dest = root / "delivery"
             mf.commit_delivery_dir(str(cand_a), str(dest), src_abs=str(root), project_root=str(root))
 
-            orig_rename = os.rename
-            calls = {"n": 0}
+            orig_replace = os.replace
 
-            def fail_second_rename(src, dst):
-                calls["n"] += 1
-                if str(dst) == str(dest) and calls["n"] == 2:
-                    raise OSError("simulated interrupt during swap")
-                return orig_rename(src, dst)
+            def fail_switch(src, dst):
+                if str(dst) == str(dest):
+                    raise OSError("simulated interrupt at atomic switch")
+                return orig_replace(src, dst)
 
-            with patch.object(os, "rename", side_effect=fail_second_rename):
+            with patch.object(os, "replace", side_effect=fail_switch):
                 with self.assertRaises(OSError):
                     mf.commit_delivery_dir(str(cand_b), str(dest), src_abs=str(root), project_root=str(root))
             self.assertTrue((dest / "manifest.json").is_file())
             self.assertEqual((dest / "core.kpkg").read_text(encoding="utf-8"), "a")
 
-    def test_P08_overlapping_commits_cannot_nest(self):
+    def test_P08_stale_generation_conflict(self):
+        import multiprocessing as mp
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cand_orig = _make_bundle(root / "cand-orig", "orig")
+            cand_a = _make_bundle(root / "cand-a", "a")
+            cand_b = _make_bundle(root / "cand-b", "b")
+            dest = root / "delivery"
+            mf.commit_delivery_dir(str(cand_orig), str(dest), src_abs=str(root), project_root=str(root))
+            base_gen = mf.get_delivery_generation(str(dest))
+
+            ready_a = root / "ready-a"
+            ready_b = root / "ready-b"
+            go = root / "go"
+            ctx = mp.get_context("fork")
+            procs = [
+                ctx.Process(target=_p08_worker, args=(str(cand_a), str(dest), str(root), base_gen, str(ready_a), str(go))),
+                ctx.Process(target=_p08_worker, args=(str(cand_b), str(dest), str(root), base_gen, str(ready_b), str(go))),
+            ]
+            for p in procs:
+                p.start()
+            deadline = time.monotonic() + 6.0
+            while not (ready_a.exists() and ready_b.exists()) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            go.write_text("go", encoding="utf-8")
+            for p in procs:
+                p.join(10)
+
+            self.assertTrue(all(p.exitcode is not None for p in procs))
+            self.assertEqual(sum(p.exitcode == 0 for p in procs), 1, [p.exitcode for p in procs])
+            self.assertEqual(list(dest.glob("*commit-*")), [])
+            self.assertIn((dest / "core.kpkg").read_text(encoding="utf-8"), ("a", "b"))
+            self.assertTrue((dest / "manifest.json").is_file())
+
+    def test_P08_sequential_valid_publishes_both_succeed(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             cand_a = _make_bundle(root / "cand-a", "a")
             cand_b = _make_bundle(root / "cand-b", "b")
             dest = root / "delivery"
-            mf.commit_delivery_dir(str(cand_a), str(dest), src_abs=str(root), project_root=str(root))
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f1 = pool.submit(mf.commit_delivery_dir, str(cand_a), str(dest), str(root), str(root))
-                f2 = pool.submit(mf.commit_delivery_dir, str(cand_b), str(dest), str(root), str(root))
-                f1.result()
-                f2.result()
-
-            nested = list(dest.glob("*commit-*"))
-            self.assertEqual(nested, [])
-            self.assertIn((dest / "core.kpkg").read_text(encoding="utf-8"), ("a", "b"))
-            self.assertTrue((dest / "manifest.json").is_file())
+            g0 = mf.get_delivery_generation(str(dest))
+            mf.commit_delivery_dir(str(cand_a), str(dest), src_abs=str(root), project_root=str(root), expected_generation=g0)
+            g1 = mf.get_delivery_generation(str(dest))
+            mf.commit_delivery_dir(str(cand_b), str(dest), src_abs=str(root), project_root=str(root), expected_generation=g1)
+            self.assertEqual((dest / "core.kpkg").read_text(encoding="utf-8"), "b")
 
 
 class TestV411DataAndProbeContracts(unittest.TestCase):
