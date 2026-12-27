@@ -53,7 +53,7 @@ HEALTHCHECK_CMD="python -c \"import urllib.request,sys; sys.exit(0 if urllib.req
 SECRET_MARKER="CHANGE_ME_UNIQUE_MARKER"   # 敏感常量别硬编码进源码
 REQUIRED_ENV="MY_SECRET"                  # 起服必需的环境变量，缺了拒绝启动
 VERIFY_ENV="MY_SECRET=whatever-for-verify"
-VERIFY_TIMEOUT="60"                       # 验收时等服务变健康的秒数，要加载模型的服务调大
+VERIFY_TIMEOUT="60"                       # 验收共享时限（秒）：健康检查与 VERIFY_CMD 共用同一单调时钟截止时间，超时不可通过；清理另设有限预算
 HEALTH_START_PERIOD="20s"                 # 容器启动后这段时间内健康检查失败不算数，比如 10m
 VERIFY_CMD='
 R="$(curl -fsS --max-time 30 "$VERIFY_BASE_URL/v1/models")"
@@ -62,7 +62,7 @@ grep -q my-model <<<"$R"
 '
 ```
 
-- `HEALTHCHECK_CMD` 在容器内执行，通过前一直重试，直到 `VERIFY_TIMEOUT`。镜像里的 `HEALTHCHECK` 用的也是它。
+- `HEALTHCHECK_CMD` 在容器内执行，通过前一直重试，并与随后的 `VERIFY_CMD` 共享 `VERIFY_TIMEOUT` 的单调时钟截止时间（严格模式下调用前传剩余预算、返回后复查，超时一律判失败；回收容器另设有限预算）。镜像里的 `HEALTHCHECK` 用的也是 `HEALTHCHECK_CMD`。
 - `EXPOSE_PORT` 会写进镜像的 `EXPOSE`，也是验收时映射的端口。
 - 第 4 步的来源痕迹（`github.com` 和 `ORIGIN_MARKERS`）只查本次构建写入的内容，底座自带的 label 和构建历史不算。
 - `VERIFY_CMD` 是接口探针，健康检查通过后在打包机上用 `bash -euo pipefail` 执行一次，退出码非 0 判失败。

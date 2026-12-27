@@ -87,7 +87,11 @@ def extract_builder_tree(image_id, dest):
 def collect_core_entries(extract_dir, expected, actual):
     entries = []
     mapping = actual.get("mapping", {})
-    for rel_py in expected.get("protected", []):
+    artifacts = actual.get("artifacts") if isinstance(actual.get("artifacts"), dict) else None
+    protected = expected.get("protected", [])
+    if protected and artifacts is None:
+        raise PackPartitionError("缺少编译产物证据字段 artifacts")
+    for rel_py in protected:
         rel_so = mapping.get(rel_py)
         if isinstance(rel_so, list):
             if len(rel_so) != 1:
@@ -98,6 +102,15 @@ def collect_core_entries(extract_dir, expected, actual):
         src = os.path.join(extract_dir, rel_so)
         if not os.path.isfile(src) or os.path.islink(src):
             raise PackPartitionError(f"编译产物不是普通文件: {rel_so}")
+        rec = artifacts.get(rel_so) if artifacts is not None else None
+        if not isinstance(rec, dict):
+            raise PackPartitionError(f"缺少编译产物摘要记录: {rel_so}")
+        if rec.get("size") is None or rec.get("sha256") is None or not str(rec.get("sha256")):
+            raise PackPartitionError(f"编译产物摘要记录缺少 size 或 sha256: {rel_so}")
+        if os.path.getsize(src) != int(rec["size"]):
+            raise PackPartitionError(f"编译产物大小与摘要记录不符: {rel_so}")
+        if manifest_mod.sha256_file(src) != rec["sha256"]:
+            raise PackPartitionError(f"编译产物 SHA-256 与摘要记录不符: {rel_so}")
         entries.append((rel_so, src))
         py_left = os.path.join(extract_dir, rel_py)
         if os.path.exists(py_left):
@@ -179,6 +192,7 @@ def build_partitioned(args):
         actual,
         extension_suffixes=tuple(actual.get("extension_suffixes") or ()),
         soabi=actual.get("soabi"),
+        extract_dir=extract_dir,
     )
     if errors:
         raise PackPartitionError("编译清单核对失败: " + "; ".join(errors))
@@ -339,7 +353,17 @@ def main(argv=None):
     p.add_argument("--framework", default="generic")
     p.add_argument("--strict", action="store_true")
     p.add_argument("--extra-build-args", default="[]")
-    args = p.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    norm_argv = []
+    i = 0
+    while i < len(raw_argv):
+        if raw_argv[i] == "--pip-install-args" and i + 1 < len(raw_argv):
+            norm_argv.append(f"--pip-install-args={raw_argv[i + 1]}")
+            i += 2
+        else:
+            norm_argv.append(raw_argv[i])
+            i += 1
+    args = p.parse_args(norm_argv)
     try:
         return build_partitioned(args)
     except (PackPartitionError, partition.PartitionError, manifest_mod.ManifestError, subprocess.CalledProcessError) as exc:

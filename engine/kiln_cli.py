@@ -118,6 +118,34 @@ def _parse_policy_file_spec(spec):
     return os.path.basename(spec), spec
 
 
+def _load_policy_validator(spec):
+    """加载显式声明的策略校验器（格式: /path/to/file.py:func 或 module:func），仅用于可信更新侧。"""
+    if not spec:
+        return None
+    if ":" not in spec:
+        raise PartitionError(f"--policy-validator 必须是 path_or_module:callable 格式: {spec!r}")
+    target, func_name = spec.rsplit(":", 1)
+    if not func_name:
+        raise PartitionError(f"--policy-validator 缺少函数名: {spec!r}")
+    import importlib
+    import importlib.util
+    if target.endswith(".py") or os.sep in target or "/" in target:
+        p = Path(target)
+        if not p.is_file():
+            raise PartitionError(f"--policy-validator 文件不存在: {target}")
+        mod_spec = importlib.util.spec_from_file_location("_kiln_policy_validator", str(p))
+        if mod_spec is None or mod_spec.loader is None:
+            raise PartitionError(f"无法加载策略校验器模块: {target}")
+        mod = importlib.util.module_from_spec(mod_spec)
+        mod_spec.loader.exec_module(mod)
+    else:
+        mod = importlib.import_module(target)
+    fn = getattr(mod, func_name, None)
+    if not callable(fn):
+        raise PartitionError(f"策略校验器不可调用: {spec!r}")
+    return fn
+
+
 def _cmd_update_policy(args):
     pub_pem = Path(args.trusted_pubkey).read_bytes()
     priv_pem = Path(args.signing_privkey).read_bytes()
@@ -127,6 +155,7 @@ def _cmd_update_policy(args):
         label="policy_key",
     )
     entries = [_parse_policy_file_spec(spec) for spec in args.policy_file]
+    validator = _load_policy_validator(args.policy_validator)
     new_manifest = update_policy_only(
         existing_delivery_dir=args.existing_dir,
         out_delivery_dir=args.out_dir,
@@ -136,6 +165,7 @@ def _cmd_update_policy(args):
         trusted_public_key_pem=pub_pem,
         new_version=args.version,
         expected_compat_id=args.compat_id,
+        policy_validator=validator,
     )
     print(json.dumps({
         "status": "PASS",
@@ -279,8 +309,22 @@ def _compose_docker_run(spec, to_docker_run_argv, image, name, detach, rm, ports
     return argv
 
 
+def _write_json_atomic(path, obj):
+    p = Path(path)
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
 def _cmd_start(args):
-    delivery_dir = os.path.abspath(args.delivery_dir)
+    delivery_dir = os.path.realpath(args.delivery_dir)
+    pinned_stat = os.stat(delivery_dir)
+    pinned_manifest_bytes = (Path(delivery_dir) / "manifest.json").read_bytes()
     pub_pem = Path(args.trusted_pubkey).read_bytes()
     manifest = verify_delivery_bundle(
         delivery_dir,
@@ -358,9 +402,25 @@ def _cmd_start(args):
             " 开发机请显式传入 --allow-disk，生产环境请提供可执行 tmpfs。"
         )
 
+    def _assert_pinned_delivery_unchanged():
+        try:
+            cur_stat = os.stat(delivery_dir)
+            cur_manifest_bytes = (Path(delivery_dir) / "manifest.json").read_bytes()
+        except OSError as exc:
+            raise PartitionError(f"交付目录在启动过程中不可访问，已中止: {exc}") from None
+        if (
+            (cur_stat.st_dev, cur_stat.st_ino) != (pinned_stat.st_dev, pinned_stat.st_ino)
+            or cur_manifest_bytes != pinned_manifest_bytes
+        ):
+            raise PartitionError("检测到交付目录在启动过程中被切换，已中止以避免混装不同版本")
+
+    # P03: 加载镜像后、提取公开文件前与装配前后均核对固定代次未被切换（防止 1.0.0 -> 1.0.1 静默混装）
+    _assert_pinned_delivery_unchanged()
+
     public_tmp = tempfile.mkdtemp(prefix="kiln-public-")
     try:
         _extract_public_app(image_id, public_tmp)
+        _assert_pinned_delivery_unchanged()
         assembled = assemble_bundle(
             delivery_dir=delivery_dir,
             trusted_public_key_pem=pub_pem,
@@ -374,6 +434,7 @@ def _cmd_start(args):
             memory_only=memory_only,
             require_exec=True,
         )
+        _assert_pinned_delivery_unchanged()
     finally:
         shutil.rmtree(public_tmp, ignore_errors=True)
 
@@ -418,7 +479,7 @@ def _cmd_start(args):
         "policy_dir": assembled.get("policy_dir"),
     }
     meta_path = os.path.join(assembled["instance_dir"], "start-meta.json")
-    Path(meta_path).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    _write_json_atomic(meta_path, meta)
 
     if args.detach:
         proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
@@ -428,7 +489,7 @@ def _cmd_start(args):
             raise PartitionError(f"启动容器失败（码 {proc.returncode}）{(': ' + detail) if detail else ''}")
         cid = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else None
         meta["container_id"] = cid
-        Path(meta_path).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        _write_json_atomic(meta_path, meta)
         print(json.dumps({"status": "started", **meta}, ensure_ascii=False, indent=2))
         return 0
 
@@ -492,50 +553,79 @@ def _inspect_container_ownership(name):
 
 
 def _cmd_stop(args):
+    import fcntl
+
     base_dir = args.base_dir
     instance_id = args.instance_id
     errors = []
     target_id = args.name
-    if args.name:
-        info = _inspect_container_ownership(args.name)
-        if info is None:
-            errors.append(f"无法 inspect 容器 {args.name}（可能不存在或 Docker 异常）")
-        else:
-            if args.instance_id and info["instance_id"] and info["instance_id"] != args.instance_id:
-                raise PartitionError(
-                    f"容器 {args.name} 归属 instance_id={info['instance_id']}，与请求 {args.instance_id} 不符，拒绝停止"
-                )
-            base_dir = base_dir or info["base_dir"]
-            instance_id = instance_id or info["instance_id"]
-            if info["container_id"]:
-                target_id = info["container_id"]
-        if info is not None:
-            stop_proc = subprocess.run(
-                ["docker", "stop", "-t", str(args.timeout), target_id],
-                check=False, capture_output=True, text=True,
-            )
-            if stop_proc.returncode != 0:
-                detail = (stop_proc.stderr or stop_proc.stdout or "").strip()
-                errors.append(f"docker stop 失败（rc={stop_proc.returncode}）: {detail}")
-            rm_proc = subprocess.run(
-                ["docker", "rm", "-fv", target_id],
-                check=False, capture_output=True, text=True,
-            )
-            if rm_proc.returncode != 0:
-                detail = (rm_proc.stderr or rm_proc.stdout or "").strip()
-                errors.append(f"docker rm 失败（rc={rm_proc.returncode}）: {detail}")
-    removed = False
-    if base_dir and instance_id:
-        try:
-            removed = cleanup_instance(base_dir, instance_id)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"清理装配目录失败: {exc}")
+    lock_fd = None
+    try:
+        if args.name:
+            info = _inspect_container_ownership(args.name)
+            if info is None:
+                errors.append(f"无法 inspect 容器 {args.name}（可能不存在或 Docker 异常），保留装配目录与恢复记录")
+            else:
+                if args.instance_id and info["instance_id"] and info["instance_id"] != args.instance_id:
+                    raise PartitionError(
+                        f"容器 {args.name} 归属 instance_id={info['instance_id']}，与请求 {args.instance_id} 不符，拒绝停止"
+                    )
+                if not info["managed"]:
+                    errors.append(f"容器 {args.name} 缺少受管标签 kiln.managed=1，拒绝清理")
+                base_dir = base_dir or info["base_dir"]
+                instance_id = instance_id or info["instance_id"]
+                if info["container_id"]:
+                    target_id = info["container_id"]
+                if base_dir and instance_id and not errors:
+                    lock_path = os.path.join(os.path.abspath(base_dir), f".kiln-lock-{instance_id}")
+                    if os.path.isdir(os.path.abspath(base_dir)):
+                        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            errors.append(f"实例 {instance_id} 正被其他操作占用锁，拒绝并发停止/清理")
+                if not errors:
+                    stop_proc = subprocess.run(
+                        ["docker", "stop", "-t", str(args.timeout), target_id],
+                        check=False, capture_output=True, text=True,
+                    )
+                    if stop_proc.returncode != 0:
+                        detail = (stop_proc.stderr or stop_proc.stdout or "").strip()
+                        errors.append(f"docker stop 失败（rc={stop_proc.returncode}）: {detail}")
+                    rm_proc = subprocess.run(
+                        ["docker", "rm", "-fv", target_id],
+                        check=False, capture_output=True, text=True,
+                    )
+                    if rm_proc.returncode != 0:
+                        detail = (rm_proc.stderr or rm_proc.stdout or "").strip()
+                        errors.append(f"docker rm 失败（rc={rm_proc.returncode}）: {detail}")
+        elif base_dir and instance_id:
+            lock_path = os.path.join(os.path.abspath(base_dir), f".kiln-lock-{instance_id}")
+            if os.path.isdir(os.path.abspath(base_dir)):
+                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    errors.append(f"实例 {instance_id} 正被其他操作占用锁，拒绝并发清理")
+        removed = False
+        if not errors and base_dir and instance_id:
+            try:
+                removed = cleanup_instance(base_dir, instance_id)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"清理装配目录失败: {exc}")
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
     if errors:
         print(json.dumps({
             "status": "ERROR",
             "name": args.name,
             "instance_id": instance_id,
-            "cleaned": removed,
+            "cleaned": False,
             "errors": errors,
         }, ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
@@ -549,7 +639,9 @@ def _cmd_stop(args):
 
 
 def _cmd_gc(args):
-    """回收已退出或不存在容器对应的 /dev/shm 装配目录。"""
+    """安全回收确认已退出（exited/dead）的装配目录；跳过 created、pending、锁占用或无法确认状态。"""
+    import fcntl
+
     base_dir = os.path.abspath(args.base_dir)
     if not os.path.isdir(base_dir):
         raise PartitionError(f"装配基础目录不存在: {base_dir}")
@@ -559,29 +651,67 @@ def _cmd_gc(args):
         if not entry.is_dir(follow_symlinks=False) or not entry.name.startswith("kiln-inst-"):
             continue
         inst_id = entry.name[len("kiln-inst-"):]
-        meta_path = os.path.join(entry.path, "start-meta.json")
-        if not os.path.isfile(meta_path):
-            skipped.append({"instance_id": inst_id, "reason": "no start-meta.json"})
-            continue
+        lock_path = os.path.join(base_dir, f".kiln-lock-{inst_id}")
+        lock_fd = None
         try:
-            meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
-        except Exception as exc:  # noqa: BLE001
-            skipped.append({"instance_id": inst_id, "reason": f"bad meta: {exc}"})
-            continue
-        target = meta.get("container_id") or meta.get("container")
-        if not target:
-            skipped.append({"instance_id": inst_id, "reason": "missing container id/name"})
-            continue
-        insp = subprocess.run(
-            ["docker", "inspect", "-f", "{{.State.Running}}", target],
-            check=False, capture_output=True, text=True,
-        )
-        is_running = (insp.returncode == 0 and (insp.stdout or "").strip() == "true")
-        if is_running:
-            skipped.append({"instance_id": inst_id, "reason": "still running"})
-            continue
-        if cleanup_instance(base_dir, inst_id):
-            removed.append(inst_id)
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                skipped.append({"instance_id": inst_id, "reason": "instance lock held"})
+                continue
+            meta_path = os.path.join(entry.path, "start-meta.json")
+            if not os.path.isfile(meta_path):
+                skipped.append({"instance_id": inst_id, "reason": "no start-meta.json"})
+                continue
+            try:
+                meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                skipped.append({"instance_id": inst_id, "reason": f"bad meta: {exc}"})
+                continue
+            # P05: container_id 为 null 说明尚在预启动窗口（docker run 未返回），绝不删除
+            if "container_id" in meta and not meta.get("container_id"):
+                skipped.append({"instance_id": inst_id, "reason": "pending launch (container_id is null)"})
+                continue
+            target = meta.get("container_id") or meta.get("container")
+            if not target:
+                skipped.append({"instance_id": inst_id, "reason": "missing container id/name"})
+                continue
+            insp = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", target],
+                check=False, capture_output=True, text=True,
+            )
+            if insp.returncode != 0:
+                skipped.append({"instance_id": inst_id, "reason": f"inspect failed (rc={insp.returncode})"})
+                continue
+            is_running_raw = (insp.stdout or "").strip()
+            if is_running_raw == "true":
+                skipped.append({"instance_id": inst_id, "reason": "still running"})
+                continue
+            if is_running_raw != "false":
+                skipped.append({"instance_id": inst_id, "reason": f"unexpected Running state: {is_running_raw!r}"})
+                continue
+            # P04: 进一步核对容器生命周期状态，created/paused/restarting 均跳过，仅 exited/dead 可回收
+            insp_st = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Status}}", target],
+                check=False, capture_output=True, text=True,
+            )
+            if insp_st.returncode != 0:
+                skipped.append({"instance_id": inst_id, "reason": f"inspect status failed (rc={insp_st.returncode})"})
+                continue
+            status = (insp_st.stdout or "").strip().lower()
+            if status not in ("exited", "dead"):
+                skipped.append({"instance_id": inst_id, "reason": f"container state={status or 'unknown'}"})
+                continue
+            if cleanup_instance(base_dir, inst_id):
+                removed.append(inst_id)
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(lock_fd)
     print(json.dumps({"removed": removed, "skipped": skipped}, ensure_ascii=False, indent=2))
     return 0
 
@@ -620,6 +750,7 @@ def main(argv=None):
     p_up.add_argument("--trusted-pubkey", required=True)
     p_up.add_argument("--version", default=None)
     p_up.add_argument("--compat-id", default=None)
+    p_up.add_argument("--policy-validator", default=None, help="可选候选策略校验器（path_or_module:callable）")
     p_up.set_defaults(func=_cmd_update_policy)
 
     p_a = sub.add_parser("assemble", help="一次性离线预启动装配")
