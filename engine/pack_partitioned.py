@@ -88,7 +88,10 @@ def collect_core_entries(extract_dir, expected, actual):
     entries = []
     mapping = actual.get("mapping", {})
     artifacts = actual.get("artifacts") if isinstance(actual.get("artifacts"), dict) else None
-    for rel_py in expected.get("protected", []):
+    protected = expected.get("protected", [])
+    if protected and artifacts is None:
+        raise PackPartitionError("缺少编译产物证据字段 artifacts")
+    for rel_py in protected:
         rel_so = mapping.get(rel_py)
         if isinstance(rel_so, list):
             if len(rel_so) != 1:
@@ -99,14 +102,15 @@ def collect_core_entries(extract_dir, expected, actual):
         src = os.path.join(extract_dir, rel_so)
         if not os.path.isfile(src) or os.path.islink(src):
             raise PackPartitionError(f"编译产物不是普通文件: {rel_so}")
-        if artifacts is not None:
-            rec = artifacts.get(rel_so)
-            if not isinstance(rec, dict):
-                raise PackPartitionError(f"缺少编译产物摘要记录: {rel_so}")
-            if rec.get("size") is not None and os.path.getsize(src) != int(rec["size"]):
-                raise PackPartitionError(f"编译产物大小与摘要记录不符: {rel_so}")
-            if rec.get("sha256") and manifest_mod.sha256_file(src) != rec["sha256"]:
-                raise PackPartitionError(f"编译产物 SHA-256 与摘要记录不符: {rel_so}")
+        rec = artifacts.get(rel_so) if artifacts is not None else None
+        if not isinstance(rec, dict):
+            raise PackPartitionError(f"缺少编译产物摘要记录: {rel_so}")
+        if rec.get("size") is None or rec.get("sha256") is None or not str(rec.get("sha256")):
+            raise PackPartitionError(f"编译产物摘要记录缺少 size 或 sha256: {rel_so}")
+        if os.path.getsize(src) != int(rec["size"]):
+            raise PackPartitionError(f"编译产物大小与摘要记录不符: {rel_so}")
+        if manifest_mod.sha256_file(src) != rec["sha256"]:
+            raise PackPartitionError(f"编译产物 SHA-256 与摘要记录不符: {rel_so}")
         entries.append((rel_so, src))
         py_left = os.path.join(extract_dir, rel_py)
         if os.path.exists(py_left):

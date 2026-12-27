@@ -208,10 +208,15 @@ def validate_runtime_spec(spec: RuntimeSpec) -> RuntimeSpec:
         raise RuntimeSpecError("nvidia 后端不能同时指定 device_ids 与显式 devices（避免静默丢弃设备映射），请二选一")
     if bdef.get("requires_devices") and spec.mapping_mode == "device" and not (ids or spec.devices):
         raise RuntimeSpecError(f"{spec.backend} 显式 device 映射模式必须提供 DEVICE_IDS 或 devices")
-    if spec.backend == "generic" and not (spec.runtime_name or spec.devices or (ids and spec.visible_env_name)):
-        raise RuntimeSpecError(
-            "generic 后端必须显式声明 runtime_name、devices 或同时提供 device_ids 与 visible_env_name"
-        )
+    if spec.backend == "generic":
+        if not (spec.runtime_name or spec.devices or (ids and spec.visible_env_name)):
+            raise RuntimeSpecError(
+                "generic 后端必须显式声明 runtime_name、devices 或同时提供 device_ids 与 visible_env_name"
+            )
+        if ids and not spec.visible_env_name and not spec.devices:
+            raise RuntimeSpecError(
+                "generic 后端指定 device_ids 时必须声明 visible_env_name（或改用显式 devices），避免静默丢弃设备选择"
+            )
     if spec.expected_device_count is not None:
         effective_count = len(ids) if ids else len(spec.devices)
         if effective_count > 0 and effective_count != spec.expected_device_count:

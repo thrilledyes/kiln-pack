@@ -479,12 +479,14 @@ def update_policy_only(
     new_version=None,
     expected_compat_id=None,
     allow_policy_path_change=False,
+    policy_validator=None,
 ):
     """仅更新 Policy：复用完全相同的 runtime.tar、core.kpkg 和 compat_id，生成新的签名清单。
 
-    安全保证（P01 / P02）：
+    安全保证（P01 / P02 / 策略候选校验）：
       - 绝不原地覆盖或修改 existing_delivery_dir（拒绝相同目录、父子嵌套目录或已存在非空目录）；
       - 保留旧策略中已有的全部逻辑路径（禁止静默重命名或删减，除非显式 allow_policy_path_change=True）；
+      - 若提供 policy_validator(policy_dir)，在签名前使用业务声明的校验器验证候选（无需 Core 密钥）；
       - 先在同文件系统临时目录构建并从磁盘回读验签通过后，再原子重命名到 out_delivery_dir。
     """
     existing_dir = Path(existing_delivery_dir)
@@ -530,13 +532,34 @@ def update_policy_only(
                 f"update-policy 缺少原策略必需路径（禁止静默重命名或删减）: {missing_paths}"
             )
 
+    import shutil
+    if policy_validator is not None:
+        val_dir = Path(tempfile.mkdtemp(prefix="kiln-policy-validate-"))
+        try:
+            for rel, src in new_policy_entries:
+                norm = _validate_archive_relpath(rel)
+                dst = val_dir / norm
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(src, (bytes, bytearray)):
+                    dst.write_bytes(bytes(src))
+                else:
+                    shutil.copy2(src, dst)
+            ok = policy_validator(str(val_dir))
+            if ok is False:
+                raise PartitionError("候选策略未通过声明的业务配置校验器")
+        except PartitionError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise PartitionError(f"候选策略校验失败: {exc}") from None
+        finally:
+            shutil.rmtree(val_dir, ignore_errors=True)
+
     runtime_info = old_manifest["partitions"]["runtime"]
     core_info = old_manifest["partitions"]["core"]
     compat_id = old_manifest["compat_id"]
     app_name = old_manifest["app_name"]
     version = new_version or old_manifest["version"]
 
-    import shutil
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     cand_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.cand-", dir=str(out_dir.parent)))
     try:
